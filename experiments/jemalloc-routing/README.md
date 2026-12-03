@@ -142,6 +142,35 @@ when written was `3b4cdaf2c272fc4c3d75b8afd574399f5cbf9f41763a5676718d84a13cb1a6
 - Resident memory follows the active-page difference once purging has run, at
   least when the effect is larger than the measurement noise.
 
+## Round 2 (predictions committed before the runs)
+
+`predict2.py` wrote `PREDICTIONS-2.md`, which was committed to git (`cdf95af`)
+before any round-2 run. `analyze_round2.py` scores the runs and writes
+`results/ROUND2.md`. **30 of 37 cells pass.**
+
+- **R1, burst footprint correction on new burst sizes (24 of 27).** The
+  correction found after the fact in round 1, F' = (16,384 + V) / objects per
+  slab, was tested on bursts of 4, 16 and 32 (round 1 used 8). The
+  uncorrected rule would have passed 13 of 27. The three failures are at
+  4 KiB with dense bursts (16 or 32 at high p), where retention exceeded the
+  prediction by 8-18%: the model still undercounts when bursts span several
+  slabs.
+- **R2a, every realistic setting at once (5 of 6).** Thread cache on, default
+  purging with a background thread, two threads, four size classes and
+  exponential lifetimes together. The prediction concerns the difference in
+  active pages between mixed and isolated routing, which cancels most of the
+  thread caches' overhead. It held within the tolerance in 5 of 6 cells; the
+  failure (64 KiB, p = 0.25) missed by under one slab. At 64 KiB the measured
+  difference ran 2-9 slabs above the prediction in every cell.
+- **R2b, resident memory under default settings (1 of 4).** With every
+  realistic setting on, jemalloc's estimate of resident memory (`stats.resident`)
+  did not track the active-page difference: it ranged from 33% below to 15%
+  above at 64 KiB. The cause has not been established. A likely factor is
+  pages that empty during the trough as long-lived objects die and remain
+  dirty until purged about 10 s later, but this has not been verified. With
+  one setting relaxed at a time (round 1, C2), the two agreed within 15% at
+  64 KiB.
+
 ## Limitations
 
 - The workload is synthetic. Placement, lifetimes and load shape are
@@ -159,7 +188,8 @@ when written was `3b4cdaf2c272fc4c3d75b8afd574399f5cbf9f41763a5676718d84a13cb1a6
 - `run_matrix.sh`, `analyze.py`: baseline sweep and figures.
 - `predict.py`, `PREDICTIONS.md`: robustness predictions, written before the runs.
 - `run_robustness.sh`, `analyze_robustness.py`: robustness sweep and scoring.
-- `results/`: summary tables, figures, `ROBUSTNESS.md`; raw time series and
+- `predict2.py`, `PREDICTIONS-2.md`, `run_round2.sh`, `analyze_round2.py`: round 2.
+- `results/`: summary tables, figures, `ROBUSTNESS.md`, `ROUND2.md`; raw time series and
   logs in `results/raw/` and `results/robust/`.
 
 ## Reproduce
@@ -170,5 +200,6 @@ Requires Docker. From this directory:
 docker build -t drain-jemalloc .
 docker run --rm -v "$PWD":/work drain-jemalloc ./run_matrix.sh       # about 10 minutes
 docker run --rm -v "$PWD":/work drain-jemalloc ./run_robustness.sh   # about 25 minutes
-docker run --rm -v "$PWD":/work drain-jemalloc sh -c 'python3 analyze.py && python3 analyze_robustness.py'
+docker run --rm -v "$PWD":/work drain-jemalloc ./run_round2.sh       # about 25 minutes
+docker run --rm -v "$PWD":/work drain-jemalloc sh -c 'python3 analyze.py && python3 analyze_robustness.py && python3 analyze_round2.py'
 ```
