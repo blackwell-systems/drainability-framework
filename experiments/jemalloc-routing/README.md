@@ -201,6 +201,27 @@ Both deviations come from allocator housekeeping (purge timing and thread
 caches), which adds to retention for a while after objects die, rather than
 from the occupancy of slabs. The raw data are in `results/diag/`.
 
+## Round 3 (predictions committed before the runs)
+
+`PREDICTIONS-3.md` (committed as `37f0a0c` before any round-3 run) tests the
+round 2 diagnosis on fresh seeds (3-5) and all three page sizes, with thread
+caches flushed and dirty pages purged at the pause and every realistic setting
+on. Its tolerances were chosen after seeing the diagnostic data. Results:
+`results/ROUND3.md`. **10 of 15 cells pass.**
+
+- **P2, kernel RSS (6 of 6).** Once caches are flushed and dirty pages purged,
+  the mixed-minus-isolated difference in kernel RSS matches the active-page
+  difference within max(10%, 512 KiB) in every cell with at least 1 MiB of
+  difference, at all three page sizes.
+- **P1, occupancy (4 of 9).** With every realistic setting combined, the
+  occupancy prediction for the active-page difference missed the tight
+  tolerance (max(8%, 3 slabs)) in 5 of 9 cells. Deviations ranged from −20%
+  (4 KiB, p = 0.1) to +15% (16 KiB, p = 0.25); 16 KiB was high in every cell.
+  The 3-6% agreement seen in the 64 KiB diagnosis did not replicate at this
+  precision. Under the combined realistic settings the estimate is accurate to
+  roughly ±20%, against a few percent in the controlled conditions of the
+  baseline and round 1.
+
 ## Limitations
 
 - The workload is synthetic. Placement, lifetimes and load shape are
@@ -220,6 +241,7 @@ from the occupancy of slabs. The raw data are in `results/diag/`.
 - `run_robustness.sh`, `analyze_robustness.py`: robustness sweep and scoring.
 - `predict2.py`, `PREDICTIONS-2.md`, `run_round2.sh`, `analyze_round2.py`: round 2.
 - `run_diag.sh`, `run_diag2.sh`, `diag_decompose.py`, `diag_occupancy.py`: diagnosis of round 2 (exploratory).
+- `predict3.py`, `PREDICTIONS-3.md`, `run_round3.sh`, `analyze_round3.py`: round 3.
 - `results/`: summary tables, figures, `ROBUSTNESS.md`, `ROUND2.md`; raw time series and
   logs in `results/raw/` and `results/robust/`.
 
