@@ -116,7 +116,7 @@
 
 Coarse-grained, non-relocating memory allocators (slab allocators, region and arena allocators, and allocators that free memory at epoch boundaries) reclaim memory in units we call \emph{granules}. A granule can be reclaimed only when it holds no live allocations, so a single long-lived allocation can retain an entire granule. We define \emph{drainability}: a granule is drainable if every allocation routed to it is freed by the granule's reclaim boundary, the point at which the allocator or program asks for the granule to be reclaimed.
 
-We give three results and an estimate. (1) \textbf{Alignment.} A granule is reclaimable at its reclaim boundary if and only if it is drainable; this follows directly from the definitions. (2) \textbf{Bounded retention under drainability.} If every closed granule is drainable, retained memory is bounded by the open granules plus the allocator's caches, a bound that does not grow with uptime but does grow with the number of CPUs or threads when caches are per-CPU. (3) \textbf{Retention bound under violation.} In any non-relocating allocator that reclaims empty granules, the number of retained closed granules never exceeds the number of live allocations that have outlived their granule's boundary. Retained memory is therefore bounded by that count multiplied by the granule size. (4) \textbf{Occupancy and amplification (an estimate).} If $V$ live long-lived allocations are spread at random over a footprint of $F$ granules, about $F(1-(1-1/F)^V)$ granules are retained: close to $V$ when $V \ll F$, and never more than the footprint. The memory cost per long-lived allocation is up to the granule size divided by the object size.
+We give three results and an estimate. (1) \textbf{Alignment.} A granule is reclaimable at its reclaim boundary if and only if it is drainable; this follows directly from the definitions. (2) \textbf{Bounded retention under drainability.} If every closed granule is drainable, retained memory is bounded by the open granules plus the allocator's caches, a bound that does not grow with uptime but does grow with the number of CPUs or threads when caches are per-CPU. (3) \textbf{Retention bound under violation.} In any non-relocating allocator that reclaims empty granules, the number of retained closed granules never exceeds the number of live allocations that have outlived their granule's boundary. Retained memory is therefore bounded by that count multiplied by the granule size. (4) \textbf{Occupancy and amplification (an estimate).} Applying a classical occupancy estimate from database block-access analysis: if $V$ live long-lived allocations are spread at random over a footprint of $F$ granules, about $F(1-(1-1/F)^V)$ granules are retained, close to $V$ when $V \ll F$ and never more than the footprint. The memory cost per long-lived allocation is up to the granule size divided by the object size.
 
 The consequence is that lifetime misalignment does not by itself cause unbounded growth. It multiplies the memory footprint of long-lived allocations by a factor of up to the granule size divided by the object size. That factor grows as granules grow, for example when allocators back their spans with 2~MiB or 1~GiB pages, which makes lifetime-aligned routing increasingly important. Unbounded growth requires either a growing population of live allocations or an allocator that never reclaims granules that empty after their boundary.
 
@@ -136,13 +136,13 @@ Consider a long-running service built on a slab or arena allocator. Every alloca
 
 One cause of this pattern is the subject of this paper. Coarse-grained allocators organize memory into reclamation units (slabs, regions, arenas, or the memory freed at an epoch boundary), which we call \emph{granules}. A granule can be returned to the system only when it contains no live allocations. If a long-lived object is placed in a granule whose other contents are short-lived, the object holds the whole granule after its neighbours are freed. The memory cost of that object is then the granule, not the object.
 
-This paper isolates the condition under which that does not happen, which we call \emph{drainability}, and quantifies what happens when it fails. The results are deliberately modest in form. The alignment theorem is a direct consequence of the definitions. The retention bound under violation is close to immediate as well. Together they show that lifetime misalignment with finite lifetimes produces \emph{bounded but amplified} retention, not unbounded growth. The useful quantities are the amplification factor and the occupancy level, and both depend on the granule size, which in practice has been increasing.
+This paper isolates the condition under which that does not happen, which we call \emph{drainability}, and quantifies what happens when it fails. The results are deliberately modest in form. The alignment theorem is a direct consequence of the definitions. The retention bound under violation is close to immediate as well, and has been observed at the level of physical pages in the huge-page literature. The occupancy estimate is a classical formula, which Maas et al.\ have already used to argue that huge pages make fragmentation harder~\cite{maas2020}. The contribution is to combine these into a model of retained memory in user-space slab allocators, and to test it. Together they show that lifetime misalignment with finite lifetimes produces \emph{bounded but amplified} retention, not unbounded growth. The useful quantities are the amplification factor and the occupancy level, and both depend on the granule size, which in practice has been increasing.
 
 \textbf{Contributions.}
 \begin{itemize}[leftmargin=*]
 \item A model with an operational definition of the reclaim boundary (Section~\ref{sec:model}).
 \item The alignment theorem and the bound on retention when routing is drainable (Sections~\ref{sec:drainability} and~\ref{sec:bounds}).
-\item A bound on retention when routing is not drainable, an occupancy estimate of where retention falls within that bound, and an amplification factor that grows with granule size (Section~\ref{sec:bounds}).
+\item A bound on retention when routing is not drainable, an application of the classical occupancy estimate to predict where retention falls within that bound, and an amplification factor that grows with granule size (Section~\ref{sec:bounds}).
 \item Experiments on two production allocators, jemalloc and mimalloc, with routing as the only variable and predictions written before the runs, which confirm the bounds and the estimate and show that allocation order within a request acts as routing (Section~\ref{sec:empirical}).
 \item A discussion of remedies, including routing, granule sizing, and allocator configuration, and of how the model does and does not apply to RCU and related techniques (Section~\ref{sec:discussion}).
 \end{itemize}
@@ -269,7 +269,7 @@ Each retained granule is closed and, by Assumption~\ref{asm:retention}(b), non-e
 If the number of live overhanging allocations is bounded by $N$, then retained memory is bounded by $N \cdot S_{\max}$, in addition to the terms of Theorem~\ref{thm:drainable}. In particular, lifetime misalignment alone, with finite lifetimes and a bounded live population, cannot produce unbounded growth.
 \end{corollary}
 
-The bound is elementary: a system needs at least one live allocation per retained granule, so retention is at most the number of such allocations multiplied by the granule size. Unbounded growth therefore requires one of the following: a live population of overhanging allocations that itself grows without bound (a logical leak, or a working set that grows); or an allocator that violates Assumption~\ref{asm:retention}(b).
+The bound is elementary: a system needs at least one live allocation per retained granule, so retention is at most the number of such allocations multiplied by the granule size. The same observation appears at the level of physical memory, where a single unmovable 4~KiB page prevents a 2~MiB pageblock, or a 1~GiB region, from being used as a huge page~\cite{panwar2018,zhao2023}. Unbounded growth therefore requires one of the following: a live population of overhanging allocations that itself grows without bound (a logical leak, or a working set that grows); or an allocator that violates Assumption~\ref{asm:retention}(b).
 
 Linear growth of retention is possible only under a condition on the live population:
 
@@ -300,7 +300,9 @@ Theorem~\ref{thm:violation} places the number of retained granules between $\lce
 \]
 When $V \ll F$ this is close to $V$, the upper bound of Theorem~\ref{thm:violation}: almost every overhanging allocation pins its own granule. As $V$ grows it approaches $F$: the allocator cannot retain more granules than its working set ever used. The simpler estimate $N_{\textit{ret}} \approx p\mu\,\mathbb{E}[D]$, which assumes one overhanging allocation per granule, is the $V \ll F$ limit. The retained memory is about $\textit{occ}(V, F)\,\bar{S}$, where $\bar{S}$ is the memory retained per pinned granule.
 
-\textbf{Placement acts as routing.} The uniform assumption concerns where in the allocation sequence the overhanging allocations occur, relative to the order in which the allocator fills granules. Other placements land elsewhere within the bounds of Theorem~\ref{thm:violation}. In an allocator that fills the oldest partly occupied granule first, an overhanging allocation made at the start of a unit of work lands in a granule already pinned by an earlier one, so overhanging allocations pack together and retention approaches the lower bound $\lceil V/C_{\max} \rceil$, as under lifetime-aligned routing. One made at the end lands in a fresh granule each time, until the pinned granules' free slots can absorb a whole unit of work, so retention stays near $V$ up to roughly the footprint. The order of allocation within a shared granule pool is therefore an implicit routing function. Section~\ref{sec:empirical} measures all three cases.
+The formula is not new. It is Cardenas' estimate of the number of disk blocks touched when $k$ records are spread uniformly over $m$ blocks~\cite{cardenas1975}; Yao gave the exact form for blocks that hold a fixed number of records~\cite{yao1977}. Maas et al.\ use its per-page form to show that a huge page is far more likely than a 4~KiB page to hold at least one long-lived object~\cite{maas2020}. What we add is its use as a prediction of retained granules after a peak, with the peak footprint as the number of bins, and the measurements in Section~\ref{sec:empirical}.
+
+\textbf{Placement acts as routing.} The uniform assumption concerns where in the allocation sequence the overhanging allocations occur, relative to the order in which the allocator fills granules. Other placements land elsewhere within the bounds of Theorem~\ref{thm:violation}. In an allocator that fills the oldest partly occupied granule first, an overhanging allocation made at the start of a unit of work lands in a granule already pinned by an earlier one, so overhanging allocations pack together and retention approaches the lower bound $\lceil V/C_{\max} \rceil$, as under lifetime-aligned routing. One made at the end lands in a fresh granule each time, until the pinned granules' free slots can absorb a whole unit of work, so retention stays near $V$ up to roughly the footprint. The order of allocation within a shared granule pool is therefore an implicit routing function. The packing policies themselves are deliberate anti-fragmentation choices: jemalloc serves allocations from the lowest-addressed partly full run~\cite{evans2011}, TCMalloc fills the spans least likely to be freed~\cite{zhou2024}, and TEMERAIRE favours fuller huge pages~\cite{temeraire}. The observation here is that, given such a policy, where long-lived allocations occur in the sequence decides where retention falls between the bounds of Theorem~\ref{thm:violation}. Section~\ref{sec:empirical} measures all three cases.
 
 \textbf{Transients.} If overhanging allocations start arriving at time 0 as a Poisson process, the expected live population at time $t$ is $\lambda \int_0^t \Pr[D > u]\, du$. It grows approximately linearly while $t$ is small compared with typical overhangs and approaches $\lambda\,\mathbb{E}[D]$ afterwards; for a fixed overhang $D = d$, it grows linearly until $t = d$ and is flat thereafter. A measurement window shorter than the overhang therefore shows linear growth even though the system is headed for a plateau. Experiments intended to distinguish the regimes must run for several overhang durations.
 
@@ -315,9 +317,9 @@ When each pinned granule holds one overhanging object of size $s$, $\alpha \appr
 
 Illustrative values for a 256-byte overhanging object are 16 for a 4~KiB slab, 256 for a 64~KiB arena, 8{,}192 for a 2~MiB huge page, and about $4 \times 10^{6}$ for a 1~GiB page. Whether a pinned granule actually retains its full size depends on the allocator. An arena typically retains all of its memory. A pinned slab can reuse its free slots for later allocations of the same size class, which reduces the effective cost when demand refills those slots. Physical memory within a pinned virtual range can sometimes be released page by page or remapped~\cite{powers2019}. The amplification factor is therefore an upper bound on the per-object cost, reached by arena-style granules and, as Section~\ref{sec:empirical} shows, by slabs when long-lived objects are sparse.
 
-Slot reuse also makes the cost depend on the shape of the load. While demand stays near its peak, the free slots of pinned granules are refilled by short-lived allocations and the retained granules are largely put to use. The excess appears when demand falls below the footprint: the pinned granules cannot be returned, although most of their slots are empty. In the experiments of Section~\ref{sec:empirical}, mixed and isolated routing are indistinguishable under steady load and differ by the full amplification during troughs.
+Slot reuse also makes the cost depend on the shape of the load. While demand stays near its peak, the free slots of pinned granules are refilled by short-lived allocations and the retained granules are largely put to use. The excess appears when demand falls below the footprint: the pinned granules cannot be returned, although most of their slots are empty. This matches the long-standing observation that fragmentation at peaks matters because of the survivors a peak leaves behind~\cite{wilson1995}, and the fragmentation Maas et al.\ attribute to long-lived objects allocated during peak usage~\cite{maas2020}. In the experiments of Section~\ref{sec:empirical}, mixed and isolated routing are indistinguishable under steady load and differ by the full amplification during troughs.
 
-The trend in granule size matters. Allocators increasingly manage memory in huge pages to reduce TLB misses. TEMERAIRE, for example, is a hugepage-aware TCMalloc whose design notes observe that every allocation on a huge page must be freed for the page to become empty, and which releases parts of mostly-empty huge pages only as a last resort~\cite{hunter2021,temeraire}. Maas et al.\ report persistent heap fragmentation of up to 2$\times$ in C++ servers from long-lived objects allocated during peak usage, and manage a huge-page heap by predicted object lifetime~\cite{maas2020}. Under the bound of Theorem~\ref{thm:violation}, the worst-case memory cost of misrouted long-lived allocations scales linearly with the granule size. In the experiments, amplification with sparse long-lived objects was 15.6, 62 and 242 at 4, 16 and 64~KiB pages, against ratios of granule to object size of 16, 64 and 256. As granules grow, lifetime-aligned routing matters more.
+The trend in granule size matters. Allocators increasingly manage memory in huge pages to reduce TLB misses. TEMERAIRE, for example, is a hugepage-aware TCMalloc whose design notes observe that every allocation on a huge page must be freed for the page to become empty, and which releases parts of mostly-empty huge pages only as a last resort~\cite{hunter2021,temeraire}. Maas et al.\ report persistent heap fragmentation of up to 2$\times$ in C++ servers from long-lived objects allocated during peak usage, and manage a huge-page heap by predicted object lifetime~\cite{maas2020}. At the level of physical pages, Panwar et al.\ note that misplaced unmovable pages amounting to only 0.19\% of memory can, in the worst case, prevent every 2~MiB region from becoming a huge page~\cite{panwar2018}. Under the bound of Theorem~\ref{thm:violation}, the worst-case memory cost of misrouted long-lived allocations scales linearly with the granule size. In the experiments, amplification with sparse long-lived objects was 15.6, 62 and 242 at 4, 16 and 64~KiB pages, against ratios of granule to object size of 16, 64 and 256. As granules grow, lifetime-aligned routing matters more.
 
 \subsection{Summary of Regimes}
 
@@ -417,9 +419,13 @@ Compacting and relocating generational collectors can move live objects out of a
 \section{Related Work}
 \label{sec:related}
 
-\textbf{Lifetime-based allocation.} Allocating objects with similar lifetimes together is an old idea. Hanson~\cite{hanson1990} allocated objects into arenas by lifetime so that whole arenas could be freed at once. Barrett and Zorn~\cite{barrett1993} predicted short-lived objects from allocation sites and segregated them. Wilson et al.~\cite{wilson1995} survey the allocator literature and the program behaviour that motivates such policies. Maas et al.~\cite{maas2020} predict lifetime classes from calling contexts with a learned model and manage a huge-page heap by lifetime. The present report does not introduce lifetime segregation; it states the condition under which segregation eliminates granule retention, and bounds the retention when it does not.
+\textbf{Lifetime-based allocation.} Allocating objects with similar lifetimes together is an old idea. Hanson~\cite{hanson1990} allocated objects into arenas by lifetime so that whole arenas could be freed at once. Barrett and Zorn~\cite{barrett1993} predicted short-lived objects from allocation sites and segregated them. Wilson et al.~\cite{wilson1995} survey the allocator literature and the program behaviour that motivates such policies. Maas et al.~\cite{maas2020} predict lifetime classes from calling contexts with a learned model and manage a huge-page heap by lifetime; their motivating argument uses the per-page occupancy probability discussed in Section~\ref{sec:steady}. The present report does not introduce lifetime segregation; it states the condition under which segregation eliminates granule retention, and bounds the retention when it does not.
 
 \textbf{Granularity-based allocators.} Slab allocation~\cite{bonwick1994} reclaims a slab when all of its objects are free. McKenney and Slingwine's parallel kernel allocator~\cite{McKenney93,McKenney02} organizes memory in four layers (per-CPU caches, a global layer, a coalesce-to-page layer, and a layer managing large blocks of virtual memory). Its coalesce-to-page layer returns a page once all of its blocks are free, and keeps pages with in-use blocks on a radix-sorted free list so that pages with the fewest free blocks are allocated from first, which gives nearly empty pages more time to drain. In the terms of this report, that is a placement policy within a size class that reduces retention under lifetime mixing. Regions~\cite{tofte1997} and arenas reclaim at scope exit. mimalloc~\cite{leijen2019} reclaims at two levels, pages and segments, and its thread-local allocation tends to group objects with related lifetimes.
+
+\textbf{Page mobility and huge pages.} The Linux page allocator groups pages by mobility, keeping unmovable allocations apart from movable and reclaimable ones so that large contiguous regions can still be formed~\cite{gorman2007}: routing by lifetime, applied at the level of physical pages. Panwar et al.\ show that unmovable pages that escape this grouping pollute pageblocks and undermine huge pages~\cite{panwar2018}, and Contiguitas identifies unmovable allocations scattered across the address space as the main cause of fragmentation in Meta's datacenters, confining them to a dedicated region~\cite{zhao2023}. In user space, TCMalloc's span prioritization packs allocations onto the spans least likely to be freed, noting that long-lived objects prevent spans from being released~\cite{zhou2024}. These systems act on the same mechanism as this report; the report's contribution is a quantitative model of how much a given mixture costs.
+
+\textbf{Block-access estimation.} The occupancy formula of Section~\ref{sec:steady} originates in database cost models for the number of blocks a query touches~\cite{cardenas1975,yao1977}.
 
 \textbf{Physical memory reclamation.} Mesh~\cite{powers2019} merges partially occupied virtual pages with non-overlapping contents onto a single physical page, reducing the physical cost of pinned granules without moving objects at the virtual level. TEMERAIRE~\cite{hunter2021,temeraire} makes TCMalloc hugepage-aware and releases parts of mostly-empty huge pages only as a last resort, so the huge page comes close to being a granule in the sense of this report, with the larger amplification that implies (Section~\ref{sec:amplification}).
 
@@ -488,7 +494,7 @@ The experiments test the retention bound (Theorem~\ref{thm:violation}), the occu
 \item \textbf{The cost appears when load falls.} In an exploratory run with steady peak load, mixed and isolated routing were indistinguishable, because later requests refill the free slots of pinned slabs.
 \end{itemize}
 
-The occupancy estimate was formulated after an initial exploratory sweep. The baseline was then rerun with five seeds and scored against predictions written in advance, so it confirms the estimate rather than testing it independently. The robustness conditions and the mimalloc replication below are tests on conditions the estimate was not fitted to.
+The occupancy estimate was adopted as the prediction after an initial exploratory sweep. The baseline was then rerun with five seeds and scored against predictions written in advance, so it confirms the estimate rather than testing it independently. The robustness conditions and the mimalloc replication below are tests on conditions the estimate was not fitted to.
 
 \subsection{Pre-registered Robustness Conditions}
 
@@ -567,7 +573,7 @@ In a non-relocating allocator, a granule can be reclaimed at its boundary exactl
 \item Revised the discussion of EBR and RCU: EBR is treated as a family of RCU implementation techniques, and stalled readers as outside the model (Section~\ref{sec:rcu}).
 \item Revised the discussion of diagnosis and remedies: granule-level tools such as \texttt{/proc/slabinfo} show the symptom, and configuration that changes routing or slab size can change retention (Section~\ref{sec:failure}). Renamed ``structural leak'' to ``structural retention''.
 \item Replaced the version~3 experiments with new experiments on jemalloc and mimalloc, including pre-registered robustness conditions (Section~\ref{sec:empirical}).
-\item Added related work on lifetime-based allocation, layered kernel allocation, huge pages, and safe memory reclamation.
+\item Added related work on lifetime-based allocation, layered kernel allocation, page mobility and huge-page fragmentation, allocator placement policies, block-access estimation, and safe memory reclamation, and credited the occupancy formula to its sources.
 \end{itemize}
 
 % Acknowledgment left for the author to decide:
@@ -586,10 +592,25 @@ J.~Bonwick.
 \newblock The slab allocator: An object-caching kernel memory allocator.
 \newblock In \emph{Proc. USENIX Summer 1994 Technical Conference}, pp.~87--98, 1994.
 
+\bibitem{cardenas1975}
+A.~F. Cardenas.
+\newblock Analysis and performance of inverted data base structures.
+\newblock \emph{Communications of the ACM}, 18(5):253--263, 1975.
+
+\bibitem{evans2011}
+J.~Evans.
+\newblock Scalable memory allocation using jemalloc.
+\newblock Facebook Engineering blog, January 3, 2011. \url{https://engineering.fb.com/2011/01/03/core-infra/scalable-memory-allocation-using-jemalloc/}.
+
 \bibitem{fraser2004}
 K.~Fraser.
 \newblock \emph{Practical Lock-Freedom}.
 \newblock PhD dissertation, University of Cambridge, 2004.
+
+\bibitem{gorman2007}
+M.~Gorman and A.~Whitcroft.
+\newblock Supporting the allocation of large contiguous regions of memory.
+\newblock In \emph{Proc. Ottawa Linux Symposium}, vol.~1, pp.~141--152, 2007.
 
 \bibitem{gregg}
 B.~Gregg.
@@ -669,6 +690,11 @@ M.~M. Michael.
 \newblock Hazard pointers: Safe memory reclamation for lock-free objects.
 \newblock \emph{IEEE Transactions on Parallel and Distributed Systems}, 15(6):491--504, 2004.
 
+\bibitem{panwar2018}
+A.~Panwar, A.~Prasad, and K.~Gopinath.
+\newblock Making huge pages actually useful.
+\newblock In \emph{Proc. 23rd ACM ASPLOS}, pp.~679--692, 2018.
+
 \bibitem{powers2019}
 B.~Powers, D.~Emery, and E.~D.~Berger.
 \newblock Mesh: Compacting memory management for {C/C++} applications.
@@ -710,6 +736,21 @@ M.~Tofte and J.-P.~Talpin.
 P.~R. Wilson, M.~S. Johnstone, M.~Neely, and D.~Boles.
 \newblock Dynamic storage allocation: A survey and critical review.
 \newblock In \emph{Proc. International Workshop on Memory Management (IWMM)}, LNCS 986, pp.~1--116, 1995.
+
+\bibitem{yao1977}
+S.~B. Yao.
+\newblock Approximating block accesses in database organizations.
+\newblock \emph{Communications of the ACM}, 20(4):260--261, 1977.
+
+\bibitem{zhao2023}
+K.~Zhao, K.~Xue, Z.~Wang, D.~Schatzberg, L.~Yang, A.~Manousis, J.~Weiner, R.~van~Riel, B.~Sharma, C.~Tang, and D.~Skarlatos.
+\newblock Contiguitas: The pursuit of physical memory contiguity in datacenters.
+\newblock In \emph{Proc. 50th ACM/IEEE ISCA}, 2023.
+
+\bibitem{zhou2024}
+Z.~Zhou, V.~Gogte, N.~Vaish, C.~Kennelly, P.~Xia, S.~Kanev, T.~Moseley, C.~Delimitrou, and P.~Ranganathan.
+\newblock Characterizing a memory allocator at warehouse scale.
+\newblock In \emph{Proc. 29th ACM ASPLOS}, pp.~192--206, 2024.
 
 \end{thebibliography}
 

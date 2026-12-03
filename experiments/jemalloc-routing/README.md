@@ -49,6 +49,8 @@ three page sizes).
   allocator cannot retain more than the peak ever used.
 - **Isolated routing:** ⌈V / objects per slab⌉ slabs.
 
+The occupancy formula is classical: it is Cardenas' estimate of the disk blocks touched by k records spread over m blocks (CACM 18(5), 1975), and Maas et al. (ASPLOS 2020) use its per-page form for huge pages. The experiment tests its use as a prediction of retained slabs.
+
 ## Baseline results
 
 Trough-window means over 5 seeds (`results/summary.csv`). Amplification is
