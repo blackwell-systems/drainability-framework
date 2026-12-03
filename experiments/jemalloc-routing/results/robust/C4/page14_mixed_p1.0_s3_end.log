@@ -1,0 +1,3 @@
+# mode=mixed p=1 L=600 dist=fixed N=1600 peak_objs=16384 trough_objs=64 phase=400 sizes=256 ll_sizes=256 ll_pos=end burst=8 tcache=off threads=1 sleep_ms=0 seed=3 jemalloc_page=16384 dirty_decay_ms=0 muzzy_decay_ms=0 background_thread=0
+# ll_class usable=256 nregs=64 slab_size=16384
+# done: long-lived still live=199
