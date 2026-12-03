@@ -1,448 +1,404 @@
-# Drainability: When Coarse-Grained Memory Reclamation Produces Bounded Retention
+# Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation
 
-**Dayna Blackwell, 2026**
+**Dayna Blackwell, 2026 (revised version 4)**
 
 ## Abstract
 
-Long-running services built on coarse-grained, non-relocating memory allocators - slab allocators, region allocators, arena allocators, epoch-based reclamation systems - face a fundamental question: under what conditions is memory retention bounded? We define *drainability* as a structural property of allocation lifetimes relative to the lifecycle of the granule to which they are routed, and prove that it is the necessary and sufficient condition for bounded retention in these systems.
+Coarse-grained, non-relocating memory allocators (slab allocators, region and arena allocators, and allocators that free memory at epoch boundaries) reclaim memory in units we call *granules*. A granule can be reclaimed only when it holds no live allocations, so a single long-lived allocation can retain an entire granule. We define *drainability*: a granule is drainable if every allocation routed to it is freed by the granule’s reclaim boundary, the point at which the allocator or program asks for the granule to be reclaimed.
 
-We establish two results:
+We give three results and an estimate. (1) **Alignment.** A granule is reclaimable at its reclaim boundary if and only if it is drainable; this follows directly from the definitions. (2) **Bounded retention under drainability.** If every closed granule is drainable, retained memory is bounded by the open granules plus the allocator’s caches, a bound that does not grow with uptime but does grow with the number of CPUs or threads when caches are per-CPU. (3) **Retention bound under violation.** In any non-relocating allocator that reclaims empty granules, the number of retained closed granules never exceeds the number of live allocations that have outlived their granule’s boundary. Retained memory is therefore bounded by that count multiplied by the granule size. (4) **Steady state and amplification (an estimate).** Under stationary conditions the expected number of retained granules is the rate at which granules close with an overhanging allocation multiplied by the mean overhang time; the memory cost per overhanging allocation is roughly the granule size divided by the object size.
 
-**Alignment Theorem.** A granule is reclaimable at its designated reclaim boundary if and only if every allocation routed to it has completed by that boundary.
+The consequence is that lifetime misalignment does not by itself cause unbounded growth. It multiplies the memory footprint of long-lived allocations by a factor of up to the granule size divided by the object size. That factor grows as granules grow, for example when allocators back their spans with 2 MiB or 1 GiB pages, which makes lifetime-aligned routing increasingly important. Unbounded growth requires either a growing population of live allocations or an allocator that never reclaims granules that empty after their boundary. An earlier version of this report claimed unbounded growth under violation and presented experiments as validation; that claim was incorrect and those experiments are withdrawn (Section 8).
 
-**Pinning Growth Theorem.** If a positive fraction of granules retain at least one live allocation at their reclaim boundary, and granules close at a sustained rate, then the number of retained granules grows at least linearly in the number of reclamation cycles.
-
-Together, these results establish a sharp dichotomy: when the routing function aligns allocation lifetimes with granule reclaim boundaries (drainability satisfied), retained memory is bounded by a constant independent of total allocation volume, request count, or uptime. When it does not (drainability violated), retained memory grows without bound. There is no intermediate asymptotic regime - the system either plateaus or diverges, determined entirely by whether the routing function satisfies drainability.
-
-This yields a precise distinction between two failure modes: *logical leaks*, where an allocation is never freed (a correctness bug), and *structural leaks*, where all allocations are eventually freed but lifetime-granularity misalignment prevents granules from draining - producing unbounded memory growth that is invisible to conventional leak detectors.
-
-We validate both results empirically in an epoch-based allocator. A two-point experiment observes a 238× differential in recycle rate between lifetime-mixed and lifetime-isolated routing under identical allocator logic, differing only in allocation routing. A parametric sweep across seven violation fractions (p = 0 to p = 1.0) confirms that RSS growth scales linearly with the violation fraction (R² ≥ 0.998), with a constant per-epoch cost coefficient, validating the quantitative prediction of the pinning growth theorem. This work does not introduce a new allocator; it characterizes the structural condition that determines whether coarse-grained reclamation produces bounded or unbounded memory retention in long-running systems.
+> **Revision note (version 4).** Version 3 of this report stated that drainability violation produces retained memory that grows at least linearly and without bound, and that there is no regime between constant and unbounded retention. That statement is wrong whenever allocations have finite lifetimes and the live population is bounded: each retained granule must contain a live allocation, so retention is bounded by the live population multiplied by the granule size (Theorem 3). Version 3 also presented a parametric sweep and a two-point experiment as validation. On re-examination, the sweep’s harness performed no epoch advances or closes, and the two-point comparison used runs of different lengths and a metric that does not count retained granules. Both are withdrawn. The list of changes at the end of this report gives details.
 
 ## 1. Introduction
 
-Consider a long-running service - an HTTP server, a database engine, a message broker - built on a slab or arena allocator. The system passes Valgrind cleanly: every allocation has a matching deallocation. AddressSanitizer reports no errors. Heap profiles show stable live-object counts. Yet under sustained production load, RSS grows linearly and without bound. The team tunes slab sizes, flushes caches more aggressively, increases free-list capacity. Nothing changes the growth slope. The system is eventually killed by the OOM reaper or requires periodic restarts.
+Consider a long-running service built on a slab or arena allocator. Every allocation is eventually freed, so Valgrind and AddressSanitizer report nothing. A heap profiler reports a modest, stable volume of live data. Yet resident memory sits many times above that live volume, rises when the number of connected clients rises, and falls only when clients disconnect or the service restarts. Tuning cache flush intervals and free-list capacities makes little difference.
 
-This failure mode is not rare. It is a recurring, structurally predictable consequence of how allocations are *routed* to reclamation units - and it is invisible to every standard diagnostic tool because those tools operate at the object level, while the failure exists at the *granule* level.
+One cause of this pattern is the subject of this paper. Coarse-grained allocators organize memory into reclamation units (slabs, regions, arenas, or the memory freed at an epoch boundary), which we call *granules*. A granule can be returned to the system only when it contains no live allocations. If a long-lived object is placed in a granule whose other contents are short-lived, the object holds the whole granule after its neighbours are freed. The memory cost of that object is then the granule, not the object.
 
-Coarse-grained memory reclamation is fundamental to systems programming. Slab allocators, region-based allocators, arena allocators, epoch-based reclamation schemes, and non-compacting generational collectors all share a common structure: memory is organized into reclamation units (which we call *granules*), and a granule can be reclaimed only when it contains no live allocations. Despite the ubiquity of this pattern, there is no standard framework for reasoning about when it succeeds. The usual diagnosis for the failure described above is "fragmentation," but this term conflates several distinct phenomena and offers no structural guidance for remediation.
+This paper isolates the condition under which that does not happen, which we call *drainability*, and quantifies what happens when it fails. The results are deliberately modest in form. The alignment theorem is a direct consequence of the definitions. The retention bound under violation is close to immediate as well. Its value is that it corrects a tempting overstatement, including one made in an earlier version of this report: lifetime misalignment with finite lifetimes produces *bounded but amplified* retention, not unbounded growth. The useful quantities are the amplification factor and the steady-state level, and both depend on the granule size, which in practice has been increasing.
 
-This paper isolates the core structural condition: *drainability*. A granule is drainable if every allocation routed to it completes by the granule's reclaim boundary. We prove that drainability is both necessary and sufficient for bounded memory retention in non-relocating, coarse-grained allocators. When the routing function satisfies drainability, retained memory is bounded by a constant independent of total allocation volume, request count, or uptime - the system plateaus. When it is violated, retained memory grows at least linearly - the system diverges. There is no intermediate asymptotic regime. This sharp dichotomy is determined entirely by the routing function, not by allocator policy, tuning, or heuristics.
+**Contributions.**
 
-The violation case produces what we call a *structural leak*: a class of memory growth failure that is distinct from logical leaks (forgotten deallocations), that is invisible to object-level tools, and that cannot be remediated by allocator tuning. The only fix is architectural: route allocations to granules whose reclaim boundaries match allocation lifetimes.
+- A model with an operational definition of the reclaim boundary (Section 2).
 
-The contribution is one of framing and proof. The alignment theorem is a direct consequence of the definitions, which is a feature rather than a limitation: it means the abstraction is well-chosen. The value lies in proving the bounded/unbounded dichotomy, naming the condition that determines which regime a system occupies, distinguishing structural leaks from logical leaks, and demonstrating that allocation *routing* - not allocator *policy* - is the determining factor. For practitioners building long-running services on coarse-grained allocators, the central result is concrete: lifetime-aligned routing is the necessary and sufficient architectural condition for bounded memory retention.
+- The alignment theorem and the bound on retention when routing is drainable (Sections 3 and 4).
 
-**Scope.** The drainability framework applies to allocators that reclaim memory at granularity boundaries without relocating live objects across granules. Compacting collectors, which can consolidate live objects into fewer granules through relocation, alter the reclaimability condition fundamentally and are outside the scope of this analysis. We discuss the relationship to compacting collection in Section 7.
+- A bound on retention when routing is not drainable, a steady-state estimate, and an amplification factor that grows with granule size (Section 4).
+
+- A discussion of remedies, including routing, granule sizing, and allocator configuration, and of how the model does and does not apply to RCU and related techniques (Section 6).
+
+**Scope.** The framework applies to allocators that do not relocate live objects across granules. Compacting collectors can evacuate live objects and are outside its scope (Section 6.4). This report contains no empirical validation; Section 8 describes what was withdrawn and what an adequate experiment would need.
 
 ## 2. Model
 
-### 2.1 Allocations and Granules
+### 2.1 Allocations, Granules, and Routing
 
-Let **A** be the set of allocations and **G** be the set of reclamation units (*granules*: slabs, regions, generations, epochs).
+Let $`\mathbf{A}`$ be the set of allocations and $`\mathbf{G}`$ the set of granules. We use *granule* for any unit of memory that the allocator reclaims as a whole: a slab \[2\], a region or arena \[5, 25\], a page in a layered allocator \[14\], a huge page backing an allocator span, or the set of memory blocks freed together at an epoch boundary.
 
-**Terminology.** We use *granule* as a unifying term for any coarse-grained reclamation unit - a contiguous block of memory that the allocator treats as an atomic unit for reclamation purposes. This encompasses slabs (Bonwick, 1994), regions and arenas (Tofte & Talpin, 1997), epochs (Fraser, 2004), and non-compacting generations. We adopt a neutral term deliberately: the theorems in this paper apply to all of these mechanisms, and using any implementation-specific name would incorrectly suggest a narrower scope.
+Each allocation $`a \in \mathbf{A}`$ has a lifetime $`[t_{\textit{alloc}}(a),\; t_{\textit{free}}(a)]`$. We assume $`t_{\textit{free}}(a) < \infty`$ except where stated; an allocation that is never freed is a logical leak. Lifetimes are properties of the running system, not only of the program text: a reader preempted for a long time, for example a vCPU descheduled on an overloaded host, can extend the lifetime of objects it references well beyond what the program logic intends.
 
-Each allocation *a* ∈ **A** has a lifetime:
+Each allocation is placed in exactly one granule by a routing function $`\rho: \mathbf{A} \to \mathbf{G}`$. For a granule $`g`$ we write
+``` math
+\textit{allocs}(g) = \{a \in \mathbf{A} : \rho(a) = g\}, \qquad \textit{live}(g, t) = \{a \in \textit{allocs}(g) : t_{\textit{alloc}}(a) \leq t < t_{\textit{free}}(a)\}.
+```
+Routing is jointly determined by the program (which scope, cache, or arena it allocates from) and the allocator (which slab or page within that scope receives the object). The same program can produce very different retention under different routing.
 
-    lifetime(a) = [t_alloc(a), t_free(a)]
+### 2.2 Reclaim Boundaries
 
-where t_free(a) < ∞ for all allocations we consider (the case t_free(a) = ∞ is a logical leak, treated separately in Section 4).
+Each granule has a lifecycle $`[t_{\textit{open}}(g),\; t_{\textit{reclaim}}(g)]`$.
 
-Each granule *g* ∈ **G** has a lifecycle with a designated reclaim boundary:
+**Definition 1** (Reclaim boundary). *The reclaim boundary $`t_{\textit{reclaim}}(g)`$ is the first time at which the program or allocator issues a request to reclaim $`g`$ that would succeed if $`g`$ held no live allocations.*
 
-    lifecycle(g) = [t_open(g), t_reclaim(g)]
+The definition is operational: the boundary is an event in the allocator’s protocol, independent of the granule’s contents. Allocators differ in whether they have such an event.
 
-Each allocation is routed to exactly one granule by a routing function:
+**Designated boundaries.** Arenas and regions have one at reset or region exit; allocators that scope granules to epochs have one at epoch close.
 
-    ρ: A → G
+**Eager reclamation.** Many allocators instead reclaim a granule when it becomes empty, subject to a bounded cache. Linux’s SLUB allocator discards a slab that becomes empty if its node already holds at least a configured minimum number of partial slabs, and otherwise keeps it on the partial list \[11\]. The coalesce-to-page layer of McKenney and Slingwine’s allocator returns a page to the system once all of its blocks are free \[14, 15\]. Where such an allocator retires a granule from further allocation at some point, we take that point as $`t_{\textit{reclaim}}(g)`$ and the definitions below apply. Where it does not, drainability is not the useful lens, but the counting argument of Theorem 3 still gives a weaker statement: the number of non-empty granules never exceeds the number of live allocations, so retained memory is at most the live allocation count multiplied by the granule size.
 
-We write ρ(a) for the granule to which allocation *a* is routed. We write live(g, t) = {a ∈ allocs(g) : t_free(a) > t} for the set of allocations in *g* that are live at time *t*. Drainability (defined in Section 3) is a property of ρ given the program's lifetime structure: the same program may produce drainable granules under one routing function and non-drainable granules under another. The central result of this paper is that reclamation success is determined by ρ, not by the allocator's reclamation policy.
+### 2.3 Reclamation Rule and Assumptions
 
-### 2.2 Reclamation Rule
+We consider *non-relocating* reclamation:
+``` math
+\textit{Reclaimable}(g, t) \iff \textit{live}(g, t) = \emptyset .
+```
+We say $`g`$ is *closed* at time $`t`$ if $`t \geq t_{\textit{reclaim}}(g)`$, and *retained* at $`t`$ if it is closed and has not been reclaimed.
 
-We consider *non-relocating* reclamation: a granule *g* is reclaimable at time *t* if and only if it contains no live allocations at *t*:
+<div id="asm:retention" class="assumption">
 
-    Reclaimable(g, t) ⟺ ∀a: ρ(a) = g ⇒ t ≥ t_free(a)
+**Assumption 1** (Retention and eventual reclamation). *(a) A closed granule that is not reclaimable remains retained; live objects are not moved across granules and granules are not merged across boundaries. (b) A closed granule that becomes empty after its boundary is reclaimed within bounded time; until then it is counted in the cache bound $`K`$ below.*
 
-Equivalently:
+Part (b) matters. An allocator that checks reclaimability only once, at the boundary event, and never revisits granules that empty later, violates (b). Such an allocator can retain unbounded memory even when the live population is bounded. That is an allocator defect, not a consequence of routing, and it is outside the model.
 
-    Reclaimable(g, t) ⟺ live(g, t) = ∅
+For the bounds in Section 4 we also assume:
 
-This captures slab reclamation, region deallocation, non-compacting generation collection, and epoch close. The key constraint is that live objects are never moved between granules.
+1.  **Bounded caches.** Empty memory held in free lists or caches is at most $`K`$ bytes. In allocators with per-CPU or per-thread caches, $`K`$ grows with the number of CPUs or threads $`P`$: for example $`K = P \cdot K_{\textit{cpu}} + K_{\textit{global}}`$. In the allocator of \[15\], each per-CPU cache holds up to twice a configured target number of blocks per size, and the global layer up to twice a second target.
 
-**Non-Relocating Retention Assumption.** We assume that a granule that is not reclaimable at its designated boundary remains retained until it becomes reclaimable at some later time. In particular, the allocator does not relocate live objects across granules, and granules are not merged across reclaim boundaries. This assumption connects the alignment theorem (Section 3.2) to the growth bounds (Section 5): a non-drainable granule at its boundary necessarily contributes to retained memory.
+2.  **Bounded open granules.** At most $`G_{\textit{open}}`$ granules are open at once. This too may grow with $`P`$, for example with one open arena per thread.
 
 ## 3. Drainability
 
-### 3.1 Definition
-
-A granule *g* is **drainable** if and only if every allocation routed to *g* completes by the reclaim boundary. Writing allocs(g) = {a ∈ **A** : ρ(a) = g} for the set of allocations routed to *g*:
-
-    Drainable(g) ⟺ ∀a ∈ allocs(g): t_free(a) ≤ t_reclaim(g)
-
-Drainability is not purely an allocator property; it is a joint property of (1) the program's allocation lifetime structure and (2) the routing function ρ. The same program may produce drainable granules under one routing and non-drainable granules under another. This is the central observation of the paper.
-
-### 3.2 Alignment Theorem
-
-**Theorem 1** (Reclaimability ⟺ Drainability at the Boundary). *For any non-relocating, coarse-grained allocator, a granule g is reclaimable at its designated reclaim boundary t_reclaim(g) if and only if g is drainable.*
-
-**Proof.**
-
-(⇒) Suppose *g* is reclaimable at t_reclaim(g). Then live(g, t_reclaim(g)) = ∅, so for every *a* ∈ allocs(g), t_free(a) ≤ t_reclaim(g). Hence *g* is drainable.
-
-(⇐) Suppose *g* is drainable. Then for every *a* ∈ allocs(g), t_free(a) ≤ t_reclaim(g), so live(g, t_reclaim(g)) = ∅, and *g* is reclaimable at t_reclaim(g). ∎
-
-The biconditional follows directly from the definitions. This is by design: the purpose of the drainability abstraction is to name the exact condition that separates reclaimable from non-reclaimable granules, not to derive a surprising consequence.
-
-The practical content of the theorem is that non-drainable granules induce *pinning pressure*: a single long-lived allocation can prevent reclaiming the entire granule and all the memory it contains.
-
-## 4. Failure Modes
-
-Two structurally distinct failure modes produce retained memory growth:
-
-**Logical leak (object-level).**
-
-    ∃a: t_free(a) = ∞
-
-An allocation is never freed. This is a correctness bug, detectable by tools such as Valgrind and AddressSanitizer.
-
-**Structural leak (granule-level).**
-
-    ∀a: t_free(a) < ∞, but ∃g: live(g, t_reclaim(g)) ≠ ∅
-
-Every allocation is eventually freed, but lifetime mixing prevents granules from draining at their reclaim boundaries.
-
-The structural leak is the more insidious failure mode precisely because it is invisible to object-level leak detectors. A system exhibiting structural leaks will pass Valgrind cleanly: every allocation has a corresponding deallocation. Yet RSS grows without bound because granules accumulate faster than they drain.
-
-**Structural Leak Principle.** In granularity-based reclamation systems, retained-granule growth (and therefore retained memory under non-relocating retention) may be asymptotically forced by lifetime-granularity misalignment, even in the complete absence of logical leaks.
-
-The practical consequence of this distinction is that each failure mode demands a different remediation strategy:
-
-| Diagnosis | Cause | Remediation |
-|---|---|---|
-| Logical leak | Missing deallocation | Find the unmatched `alloc` - tools like Valgrind and ASan detect this directly |
-| "Fragmentation" (misdiagnosis) | Assumed allocator inefficiency | Tune slab sizes, flush caches, adjust free lists - none of which change the asymptotic class |
-| Structural leak | Lifetime-granularity misalignment in ρ | Change the routing function: move the cross-lifetime allocation to a granule whose reclaim boundary matches its lifetime |
-
-The third row is the actionable contribution of the drainability framework. Systems exhibiting structural leaks are routinely misdiagnosed as the second row, leading to remediation efforts that cannot succeed.
-
-## 5. Growth Bounds
-
-We characterize retained memory growth under drainability satisfaction versus violation.
-
-### 5.1 Slab-Granularity Refinement
-
-For slab allocators with size classes, let:
-
-- *k*: a size class
-- *C_k*: objects per slab (capacity for class *k*)
-- *L_k(g, t)*: the number of live objects of class *k* in granule *g* at time *t*
-- *R_k(g, t)* = ⌈L_k(g, t) / C_k⌉: retained slabs of class *k* in *g* at time *t*
-
-A slab is reclaimable if and only if it contains zero live objects, so any live object pins its entire slab. Total retained slabs at time *t* (slabs in closed granules that are not yet reclaimable):
-
-    R(t) = Σ_{g closed by t, live(g,t) ≠ ∅} Σ_k R_k(g, t)
-
-### 5.2 Assumptions
-
-We make three bounding assumptions to isolate structural effects from allocator-internal behaviors:
-
-1. **Bounded recycling caches.** The number of empty slabs held in free lists or recycling caches is bounded by a constant *K*.
-2. **Bounded pipeline depth.** The number of simultaneously open granules is bounded by a constant *G_open*.
-3. **Non-merging.** Granules are not merged across reclaim boundaries. Each violating granule contributes a distinct set of retained slabs.
-
-These assumptions are satisfied by practical allocators and ensure that any unbounded growth in R(t) is attributable to structural pinning rather than unbounded internal caching.
-
-### 5.3 Bounded Growth Under Drainability (Theorem 2)
-
-**Theorem 2.** *If every closed granule is drainable, then R(t) is bounded independent of time.*
-
-**Proof.** Drainability implies L_k(g, t) = 0 for all size classes *k*, all closed granules *g*, and all t ≥ t_reclaim(g), so every closed granule satisfies live(g, t) = ∅ and is excluded from the sum. Retained slabs therefore consist only of slabs in currently open granules and slabs in bounded recycling caches. Let *peak_k* be the maximum number of live objects of class *k* in any single open granule. Then:
-
-    R(t) ≤ G_open · Σ_k ⌈peak_k / C_k⌉ + K
-
-This bound is constant in *t*. ∎
-
-**Corollary.** Under drainability, RSS converges to a steady-state plateau determined by the pipeline depth, peak per-granule allocation density, and cache capacity - not by total allocation volume.
-
-### 5.4 Linear Lower Bound Under Violation (Theorem 3)
-
-**Theorem 3.** *Let m(t) be the number of granules closed by time t. If there exist p > 0 and t₀ ≥ 0 such that for all t ≥ t₀, at least a fraction p of granules closed by time t each contain some size class k with L_k(g, t) ≥ 1, then:*
-
-    R(t) ≥ p · m(t)    for all t ≥ t₀
-
-**Proof.** At any time t ≥ t₀, each such granule contributes at least one retained slab (since ⌈L_k(g, t)/C_k⌉ ≥ 1 when L_k(g, t) ≥ 1). With at least p · m(t) such granules by time *t*, the bound follows. ∎
-
-**Instantiation for batch workloads.** For workloads processing requests of average size *B* allocations, granule closes scale as m(t) ≈ t/B, yielding:
-
-    R(t) = Ω(t/B)
-
-**Corollary.** Under sustained drainability violation, RSS grows without bound, at a rate proportional to the request processing rate.
-
-**On "sustained" violation.** Theorem 3 requires that at any observation time *t*, a positive fraction *p* of granules closed by *t* still contain at least one live allocation. This holds when pinning allocations' lifetimes span many granule closings - the common case for server workloads where long-lived objects (sessions, connections, caches) are mixed with short-lived objects (requests). Under steady-state workload and stable routing, new granules are pinned at a constant rate while old pinning allocations remain live, so the fraction of currently-pinned granules remains at least *p* and R(t) grows linearly in m(t). Transient mixing - a brief burst followed by clean routing - produces a bounded one-time cost rather than unbounded growth, because the pinning allocations are eventually freed and the affected granules become reclaimable.
-
-### 5.5 The Bounded/Unbounded Dichotomy
-
-Theorems 2 and 3 together establish a sharp asymptotic dichotomy for non-relocating, coarse-grained allocators under sustained workload:
-
-- **Drainability satisfied** (ρ aligns lifetimes with reclaim boundaries): R(t) = O(1). Retained memory is bounded by a constant independent of total allocation volume, request count, or uptime. The system can run indefinitely without memory growth.
-- **Drainability violated** (a positive fraction of granules are non-drainable): R(t) = Ω(t). Retained memory grows at least linearly. No allocator tuning can convert this to bounded growth within the non-relocating model.
-
-There is no intermediate asymptotic regime. The routing function ρ determines which regime the system occupies. This is the central result of the paper: for long-running services built on coarse-grained allocators, lifetime-aligned routing is the necessary and sufficient condition for bounded memory retention.
-
-## 6. Empirical Validation
-
-We validate the alignment and pinning growth theorems using a slab-granularity allocator with controlled routing.
-
-### 6.1 Two-Point Dichotomy
-
-An initial experiment established the qualitative dichotomy. A slab-granularity allocator processed identical workloads (session and request objects) under two routing functions: one mixing lifetime classes within granules (drainability violated), one isolating them (drainability satisfied). All allocator parameters were held constant; only routing changed.
-
-| Metric | Mixed (Violation) | Isolated (Satisfaction) | Predicted |
-|---|---|---|---|
-| Recycle rate | 0.28% | 66.5% | - |
-| Retained slabs | ~493K | ~2K | Ω(t) vs O(1) |
-| RSS behavior | Linear growth | Plateau | Ω(t) vs O(1) |
-
-The recycle-rate differential is 238× (66.5% / 0.28%). This confirms the qualitative prediction: drainability satisfaction produces bounded retention, violation produces unbounded growth. However, two data points cannot test the quantitative relationship between the violation fraction and the growth rate. The following experiment addresses this.
-
-### 6.2 Parametric Validation: P-Sweep
-
-To validate Theorem 3 quantitatively, we vary the fraction *p* of granules that receive a cross-lifetime allocation and measure the resulting RSS growth.
-
-**Design.** An epoch-based allocator processes 200K requests with epoch advances every 2 requests, producing exactly 100K epoch closes (m = 100,000). At each epoch open, a Bernoulli trial with probability *p* determines whether a single session-scoped object is allocated into that epoch. Session objects are never freed during the run; request objects are freed at epoch close. The allocator implementation, slab sizes, cache policy, object sizes, and request count are held constant across all seven runs. The only variable is *p*.
-
-**Results.**
-
-| p | Sessions | RSS Growth | R² | Behavior |
-|---|---|---|---|---|
-| 0.00 | 0 | 0.12 MB | - | O(1) plateau |
-| 0.01 | 1,014 | 0.50 MB | 0.905 | Linear (noisy) |
-| 0.05 | 4,924 | 2.12 MB | 0.995 | Linear |
-| 0.10 | 10,202 | 4.25 MB | 0.998 | Linear |
-| 0.25 | 24,909 | 10.38 MB | 1.000 | Linear |
-| 0.50 | 49,965 | 20.50 MB | 1.000 | Linear |
-| 1.00 | 99,999 | 41.00 MB | 1.000 | Linear |
-
-Figure 1 shows RSS over time for all seven runs. At p = 0, RSS is constant at 1.50 MB for the duration of the run. For all p > 0, RSS grows linearly and without bound, with slope proportional to p.
-
-![Figure 1: RSS over time for violation probabilities p ∈ {0, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0}. Drainability satisfied (p = 0): RSS is constant. Drainability violated (p > 0): RSS grows linearly with slope proportional to p. All runs use identical allocator logic, slab parameters, and workload; only the routing function varies.](figure_fan.png)
-
-**Linearity in p.** Dividing RSS growth by p yields a nearly constant per-epoch memory cost:
-
-| p | Growth / p (MB) |
-|---|---|
-| 0.01 | 50.0 |
-| 0.05 | 42.4 |
-| 0.10 | 42.5 |
-| 0.25 | 41.5 |
-| 0.50 | 41.0 |
-| 1.00 | 41.0 |
-
-For p ≥ 0.05, the ratio is within 4% of 41.5 MB per unit p, confirming that R(t) ≈ c·p·m(t) for a configuration-dependent constant c (the average bytes retained per pinned epoch). The p = 0.01 outlier reflects Bernoulli variance at low event counts. This linear relationship is tighter than the lower bound predicted by Theorem 3.
-
-**Linearity in t.** To verify that growth is sustained rather than transient, we measured the slope of R(t) across quartiles of the p = 1.0 run. The per-request growth rate was 0.214 KB/req in the first quartile, 0.209 in the second, 0.209 in the third, and 0.207 in the fourth - a quartile slope ratio of 0.989, indicating constant growth rate throughout the measurement window. No concavity was detected at any p value (R² ≥ 0.998 for p ≥ 0.05), confirming that pinned epochs are not being reclaimed during the run.
-
-**Detection threshold.** At p = 0.01, the growth (0.50 MB over 200K requests) is real but noisy (R² = 0.905). At p = 0.05, the signal is unambiguous (R² = 0.995). This suggests a practical detection threshold: a 1% drainability violation rate produces growth that is measurable with targeted instrumentation, while a 5% rate is visible with standard RSS monitoring.
-
-### 6.3 Limitations
-
-Both experiments use synthetic workloads with two lifetime classes (session and request objects) and a single allocator implementation. The 238× recycle-rate differential and the ~41 MB per unit p coefficient are specific to these configurations' parameters. The theoretical results (Theorems 2 and 3) are general, but validating them across multiple lifetime classes, multiple allocator implementations, real application traces, and varying size-class distributions remains future work. The p-sweep validates the predicted relationship between violation fraction and growth rate but does not characterize how the per-epoch cost c varies across allocator configurations.
-
-## 7. Discussion
-
-### 7.1 Allocation Routing Is a Structural Decision
-
-The drainability framework reveals that allocation routing is not merely an optimization concern but a structural one. Reclamation success depends on whether the routing function respects lifetime boundaries, not on how frequently granules are closed or how aggressively caches are managed.
-
-A routing-aware allocation pattern separates lifetime classes explicitly:
-
+**Definition 2** (Drainability). *A granule $`g`$ is *drainable* if every allocation routed to it is freed by its reclaim boundary:
+``` math
+\textit{Drainable}(g) \iff \forall a \in \textit{allocs}(g):\; t_{\textit{free}}(a) \leq t_{\textit{reclaim}}(g).
 ```
-// Long-lived allocations → persistent scope
-session_scope_enter();
-allocate_session_object();
-session_scope_exit();
+An allocation $`a`$ with $`t_{\textit{free}}(a) > t_{\textit{reclaim}}(\rho(a))`$ is an *overhanging* allocation, and $`t_{\textit{free}}(a) - t_{\textit{reclaim}}(\rho(a))`$ is its *overhang*.*
 
-// Short-lived allocations → rotating scope
-request_scope_enter();
-allocate_request_object();
-request_scope_exit();  // granule close triggers reclamation
+<div id="thm:alignment" class="theorem">
+
+**Theorem 1** (Alignment). *In a non-relocating allocator, a granule $`g`$ is reclaimable at $`t_{\textit{reclaim}}(g)`$ if and only if $`g`$ is drainable.*
+
+*Proof.* $`g`$ is reclaimable at $`t_{\textit{reclaim}}(g)`$ iff $`\textit{live}(g, t_{\textit{reclaim}}(g)) = \emptyset`$ iff no $`a \in \textit{allocs}(g)`$ has $`t_{\textit{free}}(a) > t_{\textit{reclaim}}(g)`$ iff $`g`$ is drainable. ◻
+
+The theorem is definitional. Its role is to name the condition precisely, so that the bounds below can be stated in terms of overhanging allocations.
+
+## 4. Retention Bounds
+
+Let $`S_g`$ be the memory retained by granule $`g`$ while it is retained, and $`S_{\max} = \max_g S_g`$. Let $`V(t)`$ be the set of overhanging allocations that are live at time $`t`$:
+``` math
+V(t) = \{a \in \mathbf{A} : t_{\textit{reclaim}}(\rho(a)) \leq t < t_{\textit{free}}(a)\}.
 ```
+Let $`N_{\textit{ret}}(t)`$ be the number of retained granules at time $`t`$, excluding empty memory counted in $`K`$, and $`M(t)`$ the total memory held by the allocator.
 
-### 7.2 The Limits of Policy
+### 4.1 Drainable Routing
 
-Under sustained drainability violation, no amount of allocator tuning can restore bounded memory growth within the non-relocating model. More frequent granule closes do not help - they simply create more non-drainable granules faster. Heuristic reordering of allocations within a granule does not help - the pinning object remains.
+<div id="thm:drainable" class="theorem">
 
-However, it is worth noting that practical mitigations can reduce the *constant factor* of the growth. Segregated free lists that probabilistically cluster allocations by lifetime, lazy coalescing strategies, and partial compaction within a granule can all slow the rate of growth. The drainability framework predicts that these approaches change the coefficient but not the asymptotic class: under sustained mixing, growth remains Ω(m(t)) regardless of mitigation effort.
-
-The only *asymptotic* fix is architectural: route allocations so that each granule's contents are lifetime-homogeneous with respect to the granule's reclaim boundary.
-
-### 7.3 Diagnosing and Fixing a Structural Leak: A Worked Example
-
-To make the framework actionable, we walk through a realistic structural leak as it would present in production, diagnosed and resolved using drainability analysis.
-
-**System.** Consider an HTTP API service using a slab allocator with rotating arenas. Each incoming request opens an arena (granule), allocates objects to service the request, and closes the arena on response completion. The allocator reclaims arenas at close.
-
-The service also maintains a connection pool. When a new client connects, the service allocates a connection metadata object (TLS state, client identity, rate-limit counters). These connection objects are long-lived - they persist for the duration of the client session, which spans hundreds or thousands of requests.
-
-**Symptom.** After deploying to production, the SRE team observes that RSS grows linearly under sustained load - approximately 12 MB per hour at 500 requests/second. The service passes Valgrind cleanly. AddressSanitizer reports no leaks. All allocations have matching deallocations. Heap profiling shows stable live-object counts. The team suspects "fragmentation" and begins tuning: adjusting slab sizes, increasing free-list capacity, adding more aggressive cache flushing. None of these changes alter the growth slope.
-
-**Diagnosis with drainability analysis.** The framework directs attention to a specific question: *are there allocations whose lifetimes exceed the reclaim boundary of the granule they are routed to?*
-
-Examining the allocation routing reveals the problem. The connection pool's `accept_connection()` path allocates connection metadata using the *current request arena* - whichever arena happens to be active when the connection is established:
-
+**Theorem 2** (Bounded retention under drainability). *Under Assumption 1 and the bounds above, if every granule is drainable, then
+``` math
+M(t) \;\leq\; G_{\textit{open}} \cdot S_{\max} + K
 ```
-fn handle_request(arena: &Arena) {
-    if new_connection {
-        // Connection metadata allocated in request arena
-        let conn = arena.alloc::<ConnMetadata>();  // ← structural violation
+for all $`t`$. The bound does not depend on uptime or total allocation volume; it depends on $`P`$ through $`K`$ and $`G_{\textit{open}}`$.*
+
+*Proof.* Under drainability, every closed granule is empty at its boundary, so by Assumption 1(b) it is reclaimed, and counted in $`K`$ until it is. The remaining memory is in open granules, at most $`G_{\textit{open}} \cdot S_{\max}`$, and in caches, at most $`K`$. ◻
+
+Long-lived allocations still occupy memory under drainable routing; they are simply in granules whose boundaries have not yet arrived (for example a per-connection arena), and they are counted among the open granules.
+
+### 4.2 Non-Drainable Routing
+
+<div id="thm:violation" class="theorem">
+
+**Theorem 3** (Retention bound under violation). *Under Assumption 1, for every time $`t`$,
+``` math
+\left\lceil \frac{|V(t)|}{C_{\max}} \right\rceil \;\leq\; N_{\textit{ret}}(t) \;\leq\; |V(t)|,
+```
+where $`C_{\max}`$ is the largest number of allocations a granule can hold at once. Consequently the memory held in retained granules is at most $`|V(t)| \cdot S_{\max}`$.*
+
+*Proof.* Each retained granule is closed and, by Assumption 1(b), non-empty, so it contains at least one live allocation; that allocation is overhanging because the granule is closed, so it belongs to $`V(t)`$. Choosing one such allocation per retained granule gives distinct allocations, because $`\rho`$ places each allocation in exactly one granule. Hence $`N_{\textit{ret}}(t) \leq |V(t)|`$. Conversely every element of $`V(t)`$ lies in some retained granule, and each granule holds at most $`C_{\max}`$ of them, giving the lower bound. ◻
+
+<div id="cor:bounded" class="corollary">
+
+**Corollary 1**. *If the number of live overhanging allocations is bounded by $`N`$, then retained memory is bounded by $`N \cdot S_{\max}`$, in addition to the terms of Theorem 2. In particular, lifetime misalignment alone, with finite lifetimes and a bounded live population, cannot produce unbounded growth.*
+
+The bound is elementary: a system needs at least one live allocation per retained granule, so retention is at most the number of such allocations multiplied by the granule size. Unbounded growth therefore requires one of the following: a live population of overhanging allocations that itself grows without bound (a logical leak, or a working set that grows); or an allocator that violates Assumption 1(b).
+
+The statement that version 3 of this report presented as a theorem survives only as a conditional consequence:
+
+<div id="prop:linear" class="proposition">
+
+**Proposition 1** (Conditional linear retention). *Let $`m(t)`$ be the number of granules closed by time $`t`$. If for all $`t \geq t_0`$ at least $`p \cdot m(t)`$ granules are retained at $`t`$, then $`|V(t)| \geq p \cdot m(t)`$ for all $`t \geq t_0`$.*
+
+*Proof.* Immediate from $`N_{\textit{ret}}(t) \leq |V(t)|`$. ◻
+
+In words: retention that grows linearly with the number of granule closes requires a population of live overhanging allocations that grows at the same rate. That describes a growing live set, not misalignment with a stable live set.
+
+### 4.3 Steady State and Transients
+
+Theorem 3 bounds retention by the live overhanging population. The size of that population depends on how often granules close with overhanging allocations and how long the overhang lasts. The following is an estimate under explicit assumptions, not a general theorem.
+
+Suppose granules close at rate $`\mu`$, each closed granule independently contains an overhanging allocation with probability $`p`$ (the *violation fraction*), at most one overhanging allocation per granule, and the overhang durations $`D`$ are independent with finite mean $`\mathbb{E}[D]`$. A retained granule then corresponds to a customer in an infinite-server queue with arrival rate $`p\mu`$ and service time $`D`$. By Little’s law \[12\], the time-average number of retained granules is
+``` math
+\overline{N_{\textit{ret}}} = p \, \mu \, \mathbb{E}[D],
+```
+and the time-average retained memory is approximately $`p \, \mu \, \mathbb{E}[D] \cdot \bar{S}`$, where $`\bar{S}`$ is the mean memory retained per pinned granule.
+
+If closes form a Poisson process starting at time 0, the expected number at time $`t`$ is
+``` math
+\mathbb{E}[N_{\textit{ret}}(t)] = p\mu \int_0^t \Pr[D > u]\, du ,
+```
+which grows approximately linearly, at rate $`p\mu`$, while $`t`$ is small compared with typical overhangs, and approaches $`p\mu\,\mathbb{E}[D]`$ afterwards. For a fixed overhang $`D = d`$, retention grows linearly until $`t = d`$ and is flat thereafter. A measurement window shorter than the overhang therefore shows linear growth even though the system is headed for a plateau. Experiments intended to distinguish the regimes must run for several overhang durations.
+
+If several overhanging allocations can share a granule, the count of distinct retained granules is smaller than the estimate above, by at most a factor of $`C_{\max}`$ (Theorem 3).
+
+### 4.4 Amplification
+
+Define the *amplification* at time $`t`$ as the ratio of memory in retained granules to the live bytes of overhanging allocations:
+``` math
+\alpha(t) = \frac{\sum_{g \text{ retained}} S_g}{\sum_{a \in V(t)} \textit{size}(a)} .
+```
+When each pinned granule holds one overhanging object of size $`s`$, $`\alpha \approx \bar{S}/s`$. Under lifetime-aligned routing, the same long-lived objects would occupy their own granules at close to their own size, so the excess memory attributable to routing is approximately $`|V(t)| \cdot (\bar{S} - s)`$.
+
+Illustrative values for a 256-byte overhanging object are 16 for a 4 KiB slab, 256 for a 64 KiB arena, 8,192 for a 2 MiB huge page, and about $`4 \times 10^{6}`$ for a 1 GiB page. Whether a pinned granule actually retains its full size depends on the allocator. An arena typically retains all of its memory. A pinned slab can reuse its free slots for later allocations of the same size class, which reduces the effective cost when demand refills those slots. Physical memory within a pinned virtual range can sometimes be released page by page or remapped \[19\]. The amplification factor is therefore an upper bound on the per-object cost, reached by arena-style granules.
+
+The trend in granule size matters. Allocators increasingly manage memory in huge pages to reduce TLB misses. TEMERAIRE, for example, is a hugepage-aware TCMalloc whose design notes observe that every allocation on a huge page must be freed for the page to become empty, and which releases parts of mostly-empty huge pages only as a last resort \[7, 24\]. Maas et al. report persistent heap fragmentation of up to 2$`\times`$ in C++ servers from long-lived objects allocated during peak usage, and manage a huge-page heap by predicted object lifetime \[13\]. Under the bound of Theorem 3, the worst-case memory cost of misrouted long-lived allocations scales linearly with the granule size. As granules grow, lifetime-aligned routing matters more.
+
+### 4.5 Summary of Regimes
+
+| **Condition** | **Retention** |
+|:---|:---|
+| Drainable routing | At most $`G_{\textit{open}} S_{\max} + K`$ (Theorem 2). |
+| Non-drainable routing, bounded live population, finite overhang | Bounded by $`\lvert V(t)\rvert \, S_{\max}`$ (Theorem 3); about $`p\mu\,\mathbb{E}[D]\,\bar{S}`$ in steady state; amplification up to $`\bar{S}/s`$. |
+| Growing live population (including never-freed allocations) | Grows with the live population, amplified by up to $`\bar{S}/s`$. |
+| Allocator does not reclaim granules that empty after their boundary | Can grow without bound with a bounded live population; violates Assumption 1(b). |
+
+## 5. Failure Modes and Diagnosis
+
+Two failure modes inflate memory in coarse-grained allocators.
+
+**Logical leak.** Some allocation is never freed: $`\exists a: t_{\textit{free}}(a) = \infty`$. Object-level tools such as Valgrind and AddressSanitizer report it.
+
+**Structural retention.** All allocations are freed, but some outlive their granule’s boundary, so granules are retained beyond the memory their live contents need. Earlier versions of this report called this a “structural leak”; we now avoid that term because, with a bounded live population, the retention is bounded (Corollary 1).
+
+Structural retention is not reported by object-level leak detectors, because every allocation is matched by a free. It is, however, visible to granule-level tools. On Linux, `/proc/slabinfo` reports active and total objects per slab cache, so a cache whose total objects greatly exceed its active objects is holding partially occupied slabs. When RCU defers frees, the drgn script `tools/rcu/rcu-cbs.py` in the Linux kernel source reports the number of outstanding RCU callbacks. The broader observability tooling described by Gregg \[4\] covers many related measurements. What these tools generally show is the symptom (low occupancy of retained granules); attributing a retained granule to the allocation site of the object that pins it requires per-granule instrumentation, discussed in Section 9.
+
+**Remedies.**
+
+| **Remedy** | **Effect in the model** |
+|:---|:---|
+| Lifetime-aligned routing | Removes overhanging allocations; retention as in Theorem 2. |
+| Smaller granules | Reduces $`\bar{S}`$ and hence amplification, at the cost of more tracking overhead and, for pages, more TLB pressure. |
+| Configuration that changes routing | Can change $`p`$, for better or worse; see below. |
+| Shorter overhang | Reduces $`\mathbb{E}[D]`$ and hence the steady-state level. |
+| Cache flushing, free-list sizing | Changes $`K`$; does not change the retained-granule term. |
+
+Some allocator configuration does change routing or granule size, and so can change structural retention. On Linux, the `slab_nomerge` boot parameter (formerly `slub_nomerge`) disables the merging of slab caches with similar object sizes. The kernel documentation motivates it chiefly by heap hardening, but its effect in this model is to stop objects from different caches, which may have very different lifetimes, from sharing slabs. The `slab_min_order`, `slab_max_order`, and `slab_min_objects` parameters change the slab order, and therefore the granule size $`S`$. Version 3 of this report claimed that structural retention “cannot be remediated by allocator tuning”; that claim was too strong.
+
+## 6. Discussion
+
+### 6.1 Is the Lifetime Known at Allocation Time?
+
+Lifetime-aligned routing requires deciding, when an object is allocated, which granule’s boundary it will fit within. Often this is straightforward: the lifetime follows from the object’s type (per-type slab caches \[2\]), from the scope that allocates it (per-request arenas \[5\]), or from its allocation site, which has long been used to predict lifetimes \[1, 13\]. Wilson et al. \[26\] survey the program behaviour, including phase behaviour, that makes such prediction work.
+
+It is not always possible. An object allocated as part of a request may later be retained in a cache, or a connection may turn out to be long-lived only after the fact. Options then include copying the object into a longer-lived granule when its lifetime changes (a programmer-directed relocation), reducing granule size to limit amplification, or accepting a bounded amplification cost. The framework does not say which is best; it says what each costs.
+
+### 6.2 A Worked Example
+
+Consider an HTTP service that allocates each request’s objects from a per-request arena of 64 KiB and resets the arena when the response completes. When a client connects, the service allocates a 512-byte connection object (TLS state, identity, rate-limit counters) from whichever request arena is active. Connections last minutes to hours; requests last milliseconds.
+
+Each arena that serves a new connection is pinned until that connection closes. With $`N`$ concurrent connections that were allocated this way, retention is about $`N \times 64`$ KiB, against $`N \times 512`$ bytes of live connection data: an amplification of 128. At 10,000 connections that is about 625 MiB of retained arenas holding about 5 MiB of live data. Resident memory tracks the number of open connections, not the request rate, and plateaus when the connection count does. Every object is freed eventually, so object-level leak detectors report nothing, while the heap profile shows live data far below resident memory.
+
+The remedy is a routing change: allocate connection objects from a connection-scoped arena (or a dedicated slab cache), so that every request arena drains at reset.
+
+    fn accept_connection(conn_arena: &Arena) {
+        let conn = conn_arena.alloc::<ConnMetadata>();
         connection_pool.register(conn);
     }
-    let req = arena.alloc::<RequestData>();
-    process(req);
-}
-// arena.close() - but conn is still live
-```
 
-This is a drainability violation. The connection object's lifetime (minutes to hours) exceeds the request arena's reclaim boundary (milliseconds). Every arena that happens to service a new connection is pinned for the duration of that connection. Under steady-state connection churn, a constant fraction of arenas are pinned at close, producing the linear growth predicted by Theorem 3.
+    fn handle_request(req_arena: &Arena) {
+        let req = req_arena.alloc::<RequestData>();
+        process(req);
+    }   // req_arena reset: drainable
 
-Critically, this is not a logical leak. The connection metadata *is* freed - when the client disconnects, the connection object is deallocated. But by then, the request arena it was allocated in has been closed and pinned for the entire session duration, retaining all the memory it contains.
+### 6.3 RCU, Epoch-Based Reclamation, and Deferred Freeing
 
-**Why conventional tools miss it.** Valgrind and ASan track object-level correctness: was every `alloc` matched by a `free`? Yes. Heap profilers track live-object counts: are objects accumulating? No - live counts are stable. RSS monitors detect growth but cannot attribute it to a cause. The failure exists at the *granule* level, in the relationship between allocation routing and lifetime structure, which no object-level tool inspects.
+Version 3 of this report described epoch-based reclamation (EBR) as a coarse-grained allocator on a par with slabs and arenas, and described a stalled reader as a drainability violation. Both descriptions were inaccurate.
 
-**Fix.** The drainability framework prescribes the remedy directly: route allocations to granules whose reclaim boundaries match allocation lifetimes. Connection metadata belongs in a connection-scoped granule, not a request-scoped one:
+EBR is a family of techniques for implementing read-copy update (RCU) \[22, 23, 3, 6\], and RCU is used for much more than memory reclamation \[16, 17\]. In RCU, what delays the end of a grace period is a reader in a read-side critical section, not an allocation routed to a granule. A reader that never exits its critical section is a bug, whereas an allocation that is never freed may be entirely legitimate. And a stalled reader delays the completion of the grace period, and with it the reclamation of everything waiting on that and later grace periods; it postpones boundaries rather than pinning one granule. The drainability model takes boundaries as given, so stalled readers are outside it.
 
-```
-fn accept_connection(conn_arena: &Arena) {
-    // Connection metadata in connection-scoped arena
-    let conn = conn_arena.alloc::<ConnMetadata>();
-    connection_pool.register(conn);
-}
+We suggest, as a modelling conjecture we have not checked against any RCU implementation, that the model applies to the memory occupied by objects awaiting RCU-deferred freeing: such an object remains allocated until its grace period ends, so the grace-period latency adds to its overhang in the slab or page that holds it.
 
-fn handle_request(req_arena: &Arena) {
-    let req = req_arena.alloc::<RequestData>();
-    process(req);
-}
-// req_arena.close() - fully drainable, no pinning
-// conn_arena reclaimed when connection closes
-```
+Closer analogues to the drainability setting are reference counting and hazard pointers \[18\]. There, holding a reference indefinitely can be legitimate, and a long-held reference keeps its object, and therefore its granule, alive. Theorem 3 then bounds the resulting retention by the number of long-held references multiplied by the granule size.
 
-After this change, every request arena contains only request-scoped allocations. Drainability is restored: all allocations in each request arena complete before the arena's reclaim boundary. RSS plateaus as predicted by Theorem 2.
+### 6.4 Relationship to Compacting Collection
 
-**What changed.** The allocator is identical. The slab sizes are identical. The cache policy is identical. The workload is identical. The only change is one routing decision - which arena a connection object is allocated in. That single routing change is the difference between Ω(t) and O(1) memory growth.
+Compacting and relocating generational collectors can move live objects out of a granule and reclaim it, so a granule need not be drainable to be reclaimed. Generational collectors do this when they promote survivors from a young generation. Drainability is therefore a condition for reclamation in non-relocating systems specifically: those with raw pointers, foreign-function interfaces, or latency constraints that rule out moving objects.
 
-This example illustrates the central claim of the paper: reclamation success is determined by structural alignment between allocation routing and lifetime semantics, and the drainability framework provides both the diagnostic question ("does any allocation outlive its granule's reclaim boundary?") and the architectural prescription ("route to a granule whose boundary matches the allocation's lifetime").
+### 6.5 Relationship to Fragmentation
 
-### 7.4 Relationship to Compacting Collection
+“Fragmentation” covers several phenomena: internal fragmentation (unused space within an allocated block), external fragmentation (free memory that cannot satisfy a request because it is not contiguous), and the retention of partially occupied granules studied here. Robson’s bounds \[20, 21\] concern the second; drainability concerns the third. A system can satisfy every allocation request while holding many partially occupied granules, and vice versa. Johnstone and Wilson \[9\] found practical fragmentation far below Robson’s worst case; we expect, but have not shown, that practical structural retention is similarly driven by how well routing follows lifetimes.
 
-Compacting garbage collectors (and relocating generational collectors) operate under a fundamentally different reclamation rule: live objects can be *moved* from one granule to another, consolidating surviving objects into fewer granules and freeing the rest. This violates the non-relocating assumption of Section 2.2 and changes the reclaimability condition entirely.
+## 7. Related Work
 
-In a compacting collector, a granule need not be drainable to be reclaimed - the collector simply evacuates its live objects first. Generational collectors exploit this directly: objects that survive a young-generation collection are *promoted* (relocated) to an older generation, allowing the young generation to be reclaimed even though it contained long-lived objects.
+**Lifetime-based allocation.** Allocating objects with similar lifetimes together is an old idea. Hanson \[5\] allocated objects into arenas by lifetime so that whole arenas could be freed at once. Barrett and Zorn \[1\] predicted short-lived objects from allocation sites and segregated them. Wilson et al. \[26\] survey the allocator literature and the program behaviour that motivates such policies. Maas et al. \[13\] predict lifetime classes from calling contexts with a learned model and manage a huge-page heap by lifetime. The present report does not introduce lifetime segregation; it states the condition under which segregation eliminates granule retention, and bounds the retention when it does not.
 
-Drainability is therefore *not* a necessary condition for reclamation in general - it is a necessary condition for reclamation *in non-relocating systems*. The framework characterizes exactly the systems where architectural routing discipline is the only path to bounded memory, as opposed to systems where the runtime can compensate through relocation. This distinction helps practitioners choose between allocator designs: if relocation is acceptable (e.g., in a managed runtime), compaction can mask lifetime mixing. If relocation is not acceptable (e.g., in systems with raw pointers, foreign function interfaces, or real-time constraints), drainability becomes a hard requirement.
+**Granularity-based allocators.** Slab allocation \[2\] reclaims a slab when all of its objects are free. McKenney and Slingwine’s parallel kernel allocator \[14, 15\] organizes memory in four layers (per-CPU caches, a global layer, a coalesce-to-page layer, and a layer managing large blocks of virtual memory). Its coalesce-to-page layer returns a page once all of its blocks are free, and keeps pages with in-use blocks on a radix-sorted free list so that pages with the fewest free blocks are allocated from first, which gives nearly empty pages more time to drain. In the terms of this report, that is a placement policy within a size class that reduces retention under lifetime mixing. Regions \[25\] and arenas reclaim at scope exit. mimalloc \[10\] reclaims at two levels, pages and segments, and its thread-local allocation tends to group objects with related lifetimes.
 
-### 7.5 Relationship to Fragmentation
+**Physical memory reclamation.** Mesh \[19\] merges partially occupied virtual pages with non-overlapping contents onto a single physical page, reducing the physical cost of pinned granules without moving objects at the virtual level. TEMERAIRE \[7, 24\] makes TCMalloc hugepage-aware and releases parts of mostly-empty huge pages only as a last resort, so the huge page comes close to being a granule in the sense of this report, with the larger amplification that implies (Section 4.4).
 
-"Fragmentation" is commonly used to describe the symptom that drainability violation produces, but the term conflates several distinct phenomena: *internal* fragmentation (wasted space within an allocated block), *external* fragmentation (free memory that cannot satisfy a request due to non-contiguity), and what we call *structural* fragmentation (granules that cannot be reclaimed due to pinning). The drainability framework provides a precise characterization of the third category and separates it from the first two, which have different causes and different remedies.
+**Safe memory reclamation.** Hart et al. \[6\] compare quiescent-state-based reclamation, EBR, and hazard pointers. See Section 6.3 for how these relate to the model.
 
-## 8. Related Work
+**Fragmentation theory.** See Robson \[20, 21\] and Johnstone and Wilson \[9\], discussed above.
 
-The research lineages below each address a specific mechanism, type system, or bound for memory management. None states the structural condition that governs reclamation success across all coarse-grained, non-relocating systems. The drainability framework fills that gap.
+## 8. Empirical Status
 
-### 8.1 Granularity-Based Systems
+Version 3 of this report presented two experiments as validation. Both are withdrawn, for the following reasons.
 
-The drainability condition applies uniformly to non-relocating systems that reclaim at granularity boundaries, including:
+**Parametric sweep.** The sweep was intended to vary the fraction $`p`$ of epochs receiving a long-lived object and to measure retention across 100,000 epoch closes. The run logs show that the allocator’s epoch policy was left in a mode that never advances, and every run reports zero epoch advances and zero epoch closes. The long-lived objects were never freed. The observed growth (about 41 MB at $`p = 1`$) matches the never-freed objects themselves packed about ten per 4 KiB slab. The sweep therefore measured a logical leak whose size was proportional to $`p`$; it did not exercise routing or granule boundaries at all.
 
-- **Slab allocators** (Bonwick, 1994; Linux SLUB): granule = slab, reclaim boundary = all objects freed.
-- **Region/arena allocators** (Tofte & Talpin, 1997; Rust's `bumpalo`): granule = region, reclaim boundary = region deallocation.
-- **Epoch-based reclamation** (Fraser, 2004; crossbeam): granule = epoch, reclaim boundary = epoch quiescence.
-- **Non-compacting generational schemes**: granule = generation, reclaim boundary = generation collection without relocation.
+**Two-point comparison.** The lifetime-mixed run processed 200,000 requests and the lifetime-isolated run 20,000. The reported “retained slabs” figure was an allocator counter (new slabs minus recycled slabs), not a count of retained granules. The mixed run’s figure, about 493,000 slabs, far exceeds the number of objects the workload was configured to keep live (a pool of about 4,000 long-lived objects plus a few hundred request objects), so by Theorem 3 most of those slabs cannot have been pinned by live objects. A plausible explanation is that slabs emptied after their epoch closed were not recycled, which would violate Assumption 1(b); we have not verified this.
 
-Among these systems, epoch-based reclamation (EBR) merits particular attention because it is where drainability violations most commonly arise in practice, albeit under different terminology. In EBR systems such as Crossbeam (Rust) or RCU (Linux), threads enter an epoch by acquiring a guard, and objects retired in that epoch cannot be reclaimed until all guards from that epoch have been released. The well-known failure mode - a slow or stalled reader holding a guard past an epoch boundary, thereby preventing reclamation of all objects retired in that epoch - is precisely a drainability violation: the guard's lifetime exceeds the reclaim boundary of its granule (the epoch). Practitioners describe this as "epoch pinning" or "stalled reclamation," and the standard remediation (ensuring readers do not hold guards across epoch boundaries) is exactly what the drainability framework prescribes: align the lifetime of each allocation (the guard) with the reclaim boundary of its granule (the epoch). Drainability thus generalizes this EBR-specific failure mode into a uniform condition that applies across all coarse-grained reclamation systems.
-
-In each case, the alignment theorem applies: deterministic reclamation at the boundary requires drainability of the granule. Bonwick (1994) provided the mechanism for efficient slab allocation; the drainability framework provides the structural precondition for its long-term sustainability under workload churn. Similarly, Tofte and Talpin (1997) established region-based lifetime management as a compiler-directed strategy; drainability characterizes when that strategy succeeds at the reclamation level regardless of whether lifetime inference is compiler-directed or programmer-directed.
-
-It is worth noting that Tofte and Talpin also identified *region proliferation* - the creation of excessive regions when lifetime inference cannot prove that objects in different regions share lifetimes - as a failure mode of region-based management. Region proliferation is the dual of drainability violation: where drainability violation places too many lifetime classes in too few granules (causing pinning), region proliferation places too few objects in too many granules (causing overhead from excessive region creation and bookkeeping). Both are failures of lifetime-granule alignment, but in opposite directions.
-
-### 8.2 Randomized Compaction and Physical Page Reclamation
-
-Mesh (Powers et al., 2019) addresses a closely related problem - reclaiming physical memory from partially-occupied allocator spans - through a technique the authors call *meshing*: randomly assigning allocations to virtual pages such that, with high probability, pairs of partially-occupied pages can be overlaid onto a single physical page without relocating objects. Mesh operates within our framework's scope (non-relocating at the virtual level) but circumvents the drainability requirement at the physical level by exploiting virtual memory aliasing. In drainability terms, Mesh does not make granules drainable; it instead reduces the physical memory cost of non-drainable granules by merging their non-overlapping contents. This is a complementary strategy: Mesh mitigates the *constant factor* of pinning-induced retention, while the drainability framework characterizes the *asymptotic class*. Under sustained lifetime mixing, Mesh reduces the coefficient of the linear growth but does not convert it to O(1) - that requires routing discipline.
-
-mimalloc (Leijen et al., 2019) organizes memory into segments divided into pages, with per-thread free lists and a segment reclamation strategy: a segment is reclaimed when all of its pages are empty. This is a direct instance of two-level granularity-based reclamation, and the drainability condition applies at both levels - a page is reclaimable when all its objects are freed, and a segment is reclaimable when all its pages are reclaimed. mimalloc's design mitigates cross-thread pinning through thread-local allocation, which is a form of implicit lifetime routing (thread-local objects tend to share lifetime characteristics). The drainability framework explains *why* this design choice is effective: thread-local routing probabilistically increases drainability by reducing lifetime mixing within each segment.
-
-### 8.3 Fragmentation Theory
-
-Robson (1971, 1977) established worst-case lower bounds on memory fragmentation for any allocator: for allocations of sizes in {1, ..., m} with maximum live memory M, any allocator may require Ω(M · log m) total memory in the worst case. These bounds characterize *external* fragmentation - the inability to satisfy allocation requests despite sufficient total free memory. The drainability framework addresses a different phenomenon: *structural* fragmentation, where free memory exists within granules but cannot be reclaimed because the granule also contains live objects. Robson's bounds apply to the allocation-level question ("can this request be satisfied?"), while drainability addresses the reclamation-level question ("can this granule be returned to the system?"). The two are complementary: a system can satisfy Robson's bounds (no allocation failures) while violating drainability (unbounded granule retention), and vice versa. Johnstone and Wilson (1998) showed empirically that practical fragmentation is far below Robson's worst case for most workloads; the drainability framework similarly predicts that practical retention is bounded when routing respects lifetime structure, and unbounded when it does not.
+**What an adequate experiment needs.** A purpose-built testbed in which each granule is a separately mapped region that is unmapped when empty, with the following acceptance criteria: the number of granule closes matches the configured number; retained granules are counted directly, not inferred from RSS or allocator counters; lifetime-mixed and lifetime-isolated routing use the same population of long-lived objects with finite lifetimes; and runs last several overhang durations. Such an experiment should show retention plateauing at a level proportional to $`p\,\mu\,\mathbb{E}[D]`$, and should measure the amplification factor directly. No long-running production workload has been examined; whether the predicted amplification appears in real services, and at what magnitude, is open.
 
 ## 9. Future Work
 
-**Static analysis of drainability.** Can drainability be checked at compile time? In the general case, determining whether an allocation's lifetime exceeds its granule's reclaim boundary requires resolving control flow and input-dependent behavior, making exact static decidability unlikely for arbitrary programs. However, conservative approximations are feasible. Rust's ownership and borrowing system already enforces a restricted form of lifetime-scoped allocation - an allocation borrowed by a scope cannot outlive that scope, which is a syntactic sufficient condition for drainability when scopes correspond to granules. Region type systems (Tofte & Talpin, 1997; Cyclone: Jim et al., 2002) enforce similar constraints through type-level region annotations. Investigating what class of routing functions can be statically verified as drainability-preserving - and what the precision-cost tradeoff looks like for practical codebases - is an open question.
+**Experiments.** Carry out the experiment described in Section 8, then extend it to real application traces and long-running services, to several allocators, and to granule sizes from 4 KiB slabs to huge pages.
 
-**Dynamic detection.** A more immediately tractable direction is runtime detection of drainability violations. We envision a *drainability profiler* operating in two modes. A *production mode* would record one bit per granule close - drainable or not - and expose the drainability satisfaction rate as a continuously monitored metric, analogous to a cache hit rate. The overhead is minimal (one timestamp comparison per close), making it viable for always-on deployment. A drop in the drainability rate would signal a structural regression before RSS growth becomes visible.
+**Attribution.** Granule-level tools show low occupancy but not which allocation pins a granule. Recording, for each retained granule, the allocation sites of its live objects and their overhang would distinguish near misses (an object freed shortly after the boundary, addressable by moving the boundary) from routing errors (an object outliving its granule by orders of magnitude). A prototype profiler along these lines is available at <https://github.com/blackwell-systems/drainability-profiler>; it has not yet been evaluated on production workloads.
 
-A *diagnostic mode*, enabled during investigation, would additionally record the allocation site and timestamp of every object live at granule close, together with the granule's reclaim timestamp. The difference between allocation lifetime and reclaim boundary - the *lifetime delta* - distinguishes near-miss violations (an object freed milliseconds after close, potentially addressable by adjusting granule boundaries) from fundamental routing mismatches (an object living hours in a millisecond-scoped granule, requiring an architectural routing change). Reporting the pinning allocation site directly identifies the line of code responsible for the structural leak.
+**Static checking.** Ownership and region type systems \[25, 8\] enforce restricted forms of scope-bounded allocation, which are sufficient conditions for drainability when scopes correspond to granules. Which routing disciplines can be checked statically, and at what cost in precision, is open.
 
-No such tool currently exists. The diagnostic gap is precisely the one identified in Section 7.3: conventional tools operate at the object level and cannot attribute RSS growth to granule-level retention. A drainability profiler would close this gap by measuring the necessary and sufficient condition for reclamation success, rather than a proxy. Integration as a reporting mode in existing allocators (jemalloc, mimalloc, bumpalo) would provide the most direct path to adoption.
-
-**Empirical breadth.** The p-sweep validates the predicted relationship between violation fraction and growth rate for a single allocator and workload. Extending this to multiple allocator implementations (slab, region, epoch), three or more lifetime classes, real application traces, and sensitivity to granule parameters (slab capacity, region size) would strengthen the empirical case further. Of particular interest is characterizing how the per-epoch cost coefficient c varies across allocator configurations, and whether the practical detection threshold (p ≈ 0.01-0.05 in our experiments) is stable across workloads.
-
-**Routing function design.** This paper characterizes when a routing function ρ produces drainable granules but does not address how to design ρ. Formalizing sufficient conditions on routing functions - for instance, temporal clustering strategies that group allocations by predicted lifetime class - would extend the framework from diagnosis to synthesis. The relationship between lifetime prediction accuracy and drainability satisfaction rates is unexplored.
-
-**Generalization across allocator hierarchies.** The drainability condition applies at any granularity boundary in a non-relocating system, including virtual memory pages in general-purpose allocators. The practical severity of a drainability violation, however, depends on whether the pinned granule permits internal reuse of freed space: arena-style granules waste the entire pinned region, while slab and page-level granules may recycle free slots internally, reducing the memory cost per pinned granule without eliminating the retention itself. Characterizing this severity spectrum - and the interaction between drainability violations at multiple levels of an allocator hierarchy - is a natural extension of the present framework.
+**Huge pages.** Quantify amplification when the granule relevant to returning memory is a 2 MiB or 1 GiB page, and the interaction between slab-level and page-level retention in layered allocators.
 
 ## 10. Conclusion
 
-We establish two structural results for coarse-grained, non-relocating memory reclamation:
+In a non-relocating allocator, a granule can be reclaimed at its boundary exactly when every allocation in it has been freed by then. When routing respects that condition, retained memory is bounded by the open granules and caches. When it does not, retained memory is still bounded, by the number of live overhanging allocations multiplied by the granule size, and is about $`p\mu\,\mathbb{E}[D]\,\bar{S}`$ in steady state. The cost of misrouting a long-lived object is therefore an amplification of its footprint by up to the ratio of granule size to object size, a ratio that grows with page and granule sizes. Unbounded growth requires a growing live population or an allocator that fails to reclaim granules that empty late.
 
-**Alignment Theorem:**
+## Changes from Version 3
 
-    Reclaimable(g, t_reclaim(g)) ⟺ ∀a ∈ allocs(g): t_free(a) ≤ t_reclaim(g)
+- Retitled from “Drainability: When Coarse-Grained Memory Reclamation Produces Bounded Retention.”
 
-**Pinning Growth Theorem:**
+- Replaced the Pinning Growth Theorem (linear lower bound) with Theorem 3 (retention bounded by live overhanging allocations); the former result is kept only as Proposition 1. Removed the claim of a sharp bounded/unbounded dichotomy and the claim that drainability is necessary and sufficient for bounded retention.
 
-    Under sustained violation with fraction p > 0: R(t) ≥ p · m(t)
+- Added the steady-state estimate, transient analysis, and amplification factor (Sections 4.3 and 4.4).
 
-Empirically, a two-point experiment demonstrates the qualitative dichotomy: a 238× recycle-rate differential (0.28% vs 66.5%) under identical allocator logic, differing only in allocation routing. A parametric p-sweep across seven violation fractions (p = 0 to p = 1.0) validates the quantitative prediction: RSS growth scales linearly with p (R² ≥ 0.998 for p ≥ 0.05), with a constant per-epoch cost coefficient stable within 4% across two orders of magnitude of the violation fraction.
+- Defined the reclaim boundary operationally (Section 2.2); defined $`\textit{allocs}(g)`$ before use; defined the violation fraction.
 
-**Core result.** For long-running services built on non-relocating, coarse-grained allocators, drainability is the necessary and sufficient condition for bounded memory retention. When the routing function ρ aligns allocation lifetimes with granule reclaim boundaries, retained memory is bounded by a constant independent of total allocation volume, request count, or uptime (Theorem 2). When it does not, retained memory grows at least linearly (Theorem 3). This is a sharp dichotomy with no intermediate asymptotic regime: the system either plateaus or diverges, and the outcome is determined entirely by the structural alignment between allocation routing and lifetime semantics - not by allocator policy, tuning, or heuristics.
+- Made the cache bound depend on the number of CPUs or threads; added Assumption 1(b).
 
-The drainability framework provides both the diagnostic question ("does any allocation outlive its granule's reclaim boundary?") and the architectural prescription ("route to a granule whose boundary matches the allocation's lifetime"). It explains a class of memory growth failures - structural leaks - that are invisible to conventional leak detection, and it defines the conditions under which coarse-grained reclamation can sustain bounded memory in perpetuity.
+- Corrected the description of EBR and RCU (Section 6.3).
+
+- Withdrew the claims that structural retention is invisible to standard tools and cannot be remedied by tuning (Section 5).
+
+- Withdrew both experiments (Section 8).
+
+- Added related work on lifetime-based allocation, layered kernel allocation, huge pages, and safe memory reclamation.
 
 ## References
 
-Bonwick, J. (1994). The Slab Allocator: An Object-Caching Kernel Memory Allocator. *Proceedings of the USENIX Summer 1994 Technical Conference*, pp. 87-98.
+\[1\]  
+D. A. Barrett and B. G. Zorn. Using lifetime predictors to improve memory allocation performance. In *Proc. ACM SIGPLAN PLDI*, pp. 187–196, 1993.
 
-Powers, B., Emery, D., & Berger, E. D. (2019). Mesh: Compacting Memory Management for C/C++ Applications. *Proceedings of the 40th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI)*, pp. 333-346.
+\[2\]  
+J. Bonwick. The slab allocator: An object-caching kernel memory allocator. In *Proc. USENIX Summer 1994 Technical Conference*, pp. 87–98, 1994.
 
-Fraser, K. (2004). Practical Lock-Freedom. *PhD Dissertation*, University of Cambridge.
+\[3\]  
+K. Fraser. *Practical Lock-Freedom*. PhD dissertation, University of Cambridge, 2004.
 
-Jim, T., Morrisett, J. G., Grossman, D., Hicks, M. W., Cheney, J., & Wang, Y. (2002). Cyclone: A Safe Dialect of C. *Proceedings of the USENIX Annual Technical Conference*, pp. 275-288.
+\[4\]  
+B. Gregg. Brendan Gregg’s homepage (performance and observability tools and writing). <https://www.brendangregg.com/>.
 
-Johnstone, M. S., & Wilson, P. R. (1998). The Memory Fragmentation Problem: Solved? *Proceedings of the 1998 ACM SIGPLAN International Symposium on Memory Management (ISMM)*, pp. 26-36.
+\[5\]  
+D. R. Hanson. Fast allocation and deallocation of memory based on object lifetimes. *Software: Practice and Experience*, 20(1):5–12, 1990.
 
-Leijen, D., Zorn, B., & de Moura, L. (2019). Mimalloc: Free List Sharding in Action. *Proceedings of the 2019 Asian Conference on Programming Languages and Systems (APLAS)*, pp. 244-265.
+\[6\]  
+T. E. Hart, P. E. McKenney, A. Demke Brown, and J. Walpole. Performance of memory reclamation for lockless synchronization. *Journal of Parallel and Distributed Computing*, 67(12):1270–1285, 2007.
 
-Robson, J. M. (1971). An Estimate of the Store Size Required for Dynamic Storage Allocation. *Journal of the ACM*, 18(3), pp. 416-423.
+\[7\]  
+A. H. Hunter, C. Kennelly, P. Turner, D. Gove, T. Moseley, and P. Ranganathan. Beyond malloc efficiency to fleet efficiency: A hugepage-aware memory allocator. In *Proc. 15th USENIX OSDI*, pp. 257–273, 2021.
 
-Robson, J. M. (1977). Worst Case Fragmentation of First Fit and Best Fit Storage Allocation Strategies. *The Computer Journal*, 20(3), pp. 242-244.
+\[8\]  
+T. Jim, J. G. Morrisett, D. Grossman, M. W. Hicks, J. Cheney, and Y. Wang. Cyclone: A safe dialect of C. In *Proc. USENIX Annual Technical Conference*, pp. 275–288, 2002.
 
-Tofte, M., & Talpin, J.-P. (1997). Region-Based Memory Management. *Information and Computation*, 132(2), pp. 109-176.
+\[9\]  
+M. S. Johnstone and P. R. Wilson. The memory fragmentation problem: Solved? In *Proc. ACM SIGPLAN ISMM*, pp. 26–36, 1998.
 
----
+\[10\]  
+D. Leijen, B. Zorn, and L. de Moura. mimalloc: Free list sharding in action. In *Proc. APLAS*, pp. 244–265, 2019.
 
-*If you use this framework, please cite:*
+\[11\]  
+Linux kernel source, `mm/slub.c` (free path and `min_partial`). <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slub.c>.
 
-Blackwell, D. (2026). Drainability: When Coarse-Grained Memory Reclamation Produces Bounded Retention. Technical Report. doi:10.5281/zenodo.18653776
+\[12\]  
+J. D. C. Little. A proof for the queuing formula: $`L = \lambda W`$. *Operations Research*, 9(3):383–387, 1961.
 
-```bibtex
-@techreport{blackwell2026drainability,
-  title     = {Drainability: When Coarse-Grained Memory Reclamation Produces Bounded Retention},
-  author    = {Blackwell, Dayna},
-  year      = {2026},
-  doi       = {10.5281/zenodo.18653776},
-  note      = {Technical Report},
-  license   = {CC-BY-4.0}
-}
-```
+\[13\]  
+M. Maas, D. G. Andersen, M. Isard, M. M. Javanmard, K. S. McKinley, and C. Raffel. Learning-based memory allocation for C++ server workloads. In *Proc. 25th ACM ASPLOS*, pp. 541–556, 2020.
+
+\[14\]  
+P. E. McKenney and J. Slingwine. Efficient kernel memory allocation on shared-memory multiprocessors. In *USENIX Conference Proceedings*, pp. 295–306, Berkeley, CA, February 1993. USENIX Association. Available: <http://www.rdrop.com/users/paulmck/scalability/paper/mpalloc.pdf> \[Viewed January 30, 2005\].
+
+\[15\]  
+P. E. McKenney, J. Slingwine, and P. Krueger. Experience with an efficient parallel kernel memory allocator. *Software: Practice and Experience*, 31(3):235–257, 2001. A version dated June 4, 2002 is available at the URL given for \[14\].
+
+\[16\]  
+P. E. McKenney. Unraveling RCU-usage mysteries (fundamentals). Linux Foundation Mentorship Series, December 7, 2021. <https://linuxfoundation.org/webinars/unraveling-rcu-usage-mysteries/>. Slides: <http://www2.rdrop.com/~paulmck/RCU/RCUusageFundamental.2021.12.07a.LF.pdf>.
+
+\[17\]  
+P. E. McKenney. Unraveling RCU-usage mysteries (additional use cases). Linux Foundation Mentorship Series, February 23, 2022. <https://linuxfoundation.org/webinars/unraveling-rcu-usage-mysteries-additional-use-cases/>. Slides: <https://events.linuxfoundation.org/wp-content/uploads/2022/02/RCUusageAdditional.2022.02.22b.LF-1.pdf>.
+
+\[18\]  
+M. M. Michael. Hazard pointers: Safe memory reclamation for lock-free objects. *IEEE Transactions on Parallel and Distributed Systems*, 15(6):491–504, 2004.
+
+\[19\]  
+B. Powers, D. Emery, and E. D. Berger. Mesh: Compacting memory management for C/C++ applications. In *Proc. 40th ACM SIGPLAN PLDI*, pp. 333–346, 2019.
+
+\[20\]  
+J. M. Robson. An estimate of the store size required for dynamic storage allocation. *Journal of the ACM*, 18(3):416–423, 1971.
+
+\[21\]  
+J. M. Robson. Worst case fragmentation of first fit and best fit storage allocation strategies. *The Computer Journal*, 20(3):242–244, 1977.
+
+\[22\]  
+J. D. Slingwine and P. E. McKenney. Apparatus and method for achieving reduced overhead mutual exclusion and maintaining coherency in a multiprocessor system utilizing execution history and thread monitoring. US Patent 5,442,758, August 1995. Assigned to International Business Machines Corp. <https://www.google.com/patents/US5442758>.
+
+\[23\]  
+J. D. Slingwine and P. E. McKenney. Apparatus and method for achieving reduced overhead mutual exclusion and maintaining coherency in a multiprocessor system utilizing execution history and thread monitoring. US Patent 5,727,209, March 1998. Assigned to International Business Machines Corp. <https://www.google.com/patents/US5727209>.
+
+\[24\]  
+A. Hunter and C. Kennelly. Temeraire: Hugepage-aware allocator. TCMalloc design documentation. <https://google.github.io/tcmalloc/temeraire.html>.
+
+\[25\]  
+M. Tofte and J.-P. Talpin. Region-based memory management. *Information and Computation*, 132(2):109–176, 1997.
+
+\[26\]  
+P. R. Wilson, M. S. Johnstone, M. Neely, and D. Boles. Dynamic storage allocation: A survey and critical review. In *Proc. International Workshop on Memory Management (IWMM)*, LNCS 986, pp. 1–116, 1995.
+
+------------------------------------------------------------------------
+
+*If you use this work, please cite:*
+
+Blackwell, D. (2026). Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation. Technical Report, version 4. `doi:10.5281/zenodo.18653776`
+
+    @techreport{blackwell2026drainability,
+      title   = {Drainability: Lifetime Alignment and Retention
+                 Amplification in Coarse-Grained Memory Reclamation},
+      author  = {Blackwell, Dayna},
+      year    = {2026},
+      doi     = {10.5281/zenodo.18653776},
+      note    = {Technical Report, version 4},
+      license = {CC-BY-4.0}
+    }
 
 *Licensed under CC-BY-4.0.*

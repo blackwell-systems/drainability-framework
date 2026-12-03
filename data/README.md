@@ -1,5 +1,7 @@
 # Drainability Framework: Supporting Data and Implementation
 
+> **Withdrawn as validation (version 4 of the paper).** The experiments in `experimental/` do not validate the paper's claims and are kept only for the record. The parametric sweep's harness performed no epoch advances or closes (every run log reports zero of each), so its growth reflects never-freed objects, not granule retention. The two-point comparison used runs of different lengths (200K vs 20K requests) and reports an allocator counter (new minus recycled slabs), not retained granules. See Section 8 ("Empirical Status") of the paper. The descriptions below predate this finding.
+
 This directory contains the empirical validation data and implementation documentation supporting the drainability framework paper.
 
 ## Overview
