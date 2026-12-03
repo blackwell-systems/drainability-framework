@@ -171,6 +171,36 @@ before any round-2 run. `analyze_round2.py` scores the runs and writes
   one setting relaxed at a time (round 1, C2), the two agreed within 15% at
   64 KiB.
 
+### Diagnosis of the round 2 deviations (exploratory, not pre-registered)
+
+`run_diag.sh` and `run_diag2.sh` rerun the R2 configuration at 64 KiB (3 values
+of p, 2 seeds, both routings) with extra columns: jemalloc's dirty and muzzy
+page counts, its metadata size, and kernel RSS from `/proc/self/statm`.
+`diag_decompose.py` and `diag_occupancy.py` analyse them. Because these runs
+came after the round 2 results, they explain the deviations but do not confirm
+predictions.
+
+- **Resident memory.** The mixed-minus-isolated difference in resident memory
+  equals the active-page difference plus the dirty-page difference plus a
+  constant metadata offset (about −390 KiB, from the isolated runs' extra
+  arenas). After the 12 s pause, jemalloc's background purging had not
+  finished, unevenly across arenas: in one trough the mixed arena's dirty
+  pages were 0 and the isolated arenas still held 41 (about 2.6 MiB); in the
+  next trough the reverse. With an explicit purge at the pause
+  (`pause_action=purge`), dirty pages are 0 in both routings, and both
+  jemalloc's resident estimate and kernel RSS match the active-page difference
+  within 4% (kernel RSS: +4%, +1.5% and −0.5% at p = 0.1, 0.25 and 1.0).
+- **The 64 KiB bias in R2a.** During troughs, long-lived objects die but active
+  pages do not fall: the freed objects stay in the shared thread cache, which
+  only allocation activity flushes. With the thread caches also flushed at the
+  pause (`pause_action=both`), the occupancy prediction for the active-page
+  difference is within 3-6% (30.1 vs 29.2, 62.9 vs 59.1, 104.9 vs 100.8 slabs),
+  against up to 9 slabs above without flushing.
+
+Both deviations come from allocator housekeeping (purge timing and thread
+caches), which adds to retention for a while after objects die, rather than
+from the occupancy of slabs. The raw data are in `results/diag/`.
+
 ## Limitations
 
 - The workload is synthetic. Placement, lifetimes and load shape are
@@ -189,6 +219,7 @@ before any round-2 run. `analyze_round2.py` scores the runs and writes
 - `predict.py`, `PREDICTIONS.md`: robustness predictions, written before the runs.
 - `run_robustness.sh`, `analyze_robustness.py`: robustness sweep and scoring.
 - `predict2.py`, `PREDICTIONS-2.md`, `run_round2.sh`, `analyze_round2.py`: round 2.
+- `run_diag.sh`, `run_diag2.sh`, `diag_decompose.py`, `diag_occupancy.py`: diagnosis of round 2 (exploratory).
 - `results/`: summary tables, figures, `ROBUSTNESS.md`, `ROUND2.md`; raw time series and
   logs in `results/raw/` and `results/robust/`.
 
