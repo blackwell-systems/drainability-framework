@@ -13,8 +13,11 @@ def cite(m):
 body = src
 body = re.sub(r'~?\\cite\{([^}]+)\}', lambda m: ' ' + cite(m), body)
 body = body.replace(r'\begin{abstract}', r'\section*{Abstract}').replace(r'\end{abstract}', '')
-body = re.sub(r'\\noindent\\fbox\{\\parbox\{[^{}]*\}\{\\small\s*', r'\\begin{quote}', body)
-body = body.replace('details.}}', r'details.\end{quote}', 1)
+# Revision-note box -> quote: the box ends at the first "}}" line ending after it starts.
+_m = re.search(r'\\noindent\\fbox\{\\parbox\{[^{}]*\}\{\\small\s*', body)
+if _m:
+    _end = body.index('}}\n', _m.end())
+    body = body[:_m.start()] + '\\begin{quote}' + body[_m.end():_end] + '\\end{quote}' + body[_end + 2:]
 # number bibliography entries
 i = [0]
 def bib(m):
