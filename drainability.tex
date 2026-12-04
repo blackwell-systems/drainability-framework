@@ -11,6 +11,7 @@
 \usepackage[T1]{fontenc}
 \usepackage{parskip}
 \usepackage{titlesec}
+\usepackage[section]{placeins}
 
 % Section spacing
 \titlespacing*{\section}{0pt}{2.5ex plus 1ex minus .2ex}{1.2ex plus .2ex}
@@ -452,19 +453,16 @@ Compacting and relocating generational collectors can move live objects out of a
 \section{Empirical Evaluation}
 \label{sec:empirical}
 
-The experiments test the retention bound (Theorem~\ref{thm:violation}), the occupancy estimate (Section~\ref{sec:steady}), and the dependence of amplification on granule size (Section~\ref{sec:amplification}), on two production allocators with routing as the only variable. Both allocators reclaim a page when it empties rather than at a designated boundary, so the experiments test the boundary-free form of the counting argument (Section~\ref{sec:boundary}): pages that hold live objects never outnumber the live objects. Isolated routing in these experiments is drainable at request granularity, since every short-lived object is freed when its request ends. Code, raw data and analysis scripts are in the \texttt{experiments/} directory of \url{https://github.com/blackwell-systems/drainability-framework}.
+We test the retention bound (Theorem~\ref{thm:violation}), the occupancy estimate (Section~\ref{sec:steady}), the dependence of amplification on granule size (Section~\ref{sec:amplification}), and the conditions under which routing pays, in two ways: controlled experiments on two production allocators with routing as the only variable, and replayed allocation traces of real programs. Predictions were written before the runs that test them, and most were committed to version control first. This section presents the findings; Appendix~\ref{app:record} gives the full record in the order the experiments were run, including every failed prediction and every design that did not work. Code, raw data and analysis scripts are in the \texttt{experiments/} directory of \url{https://github.com/blackwell-systems/drainability-framework}.
 
-\subsection{Setup}
+\subsection{Methods}
+\label{sec:methods}
 
-\textbf{Allocator.} jemalloc 5.3.0, built three times with allocator page sizes of 4, 16 and 64~KiB. For 256-byte objects a slab is one page, holding 16, 64 or 256 objects; the slab is the granule.
+\textbf{Controlled experiments.} jemalloc 5.3.0 was built with allocator page sizes of 4, 16 and 64~KiB; for 256-byte objects a slab is one page, holding 16, 64 or 256 objects, and the slab is the granule. mimalloc 2.1.2, whose 64~KiB pages hold 256 such objects, was used as a second allocator. Single-threaded ``requests'' allocate short-lived 256-byte objects and free them when the request ends. Load alternates between peak phases (400 requests of 16{,}384 objects, about 4~MiB each) and trough phases (400 requests of 64 objects). During peaks, each request allocates one long-lived object with probability $p$, at a random position among its short-lived allocations; long-lived objects live 600 requests, so a peak's long-lived objects survive into the next trough and then expire. A peak request spans $F = 16{,}384/C$ slabs: 1{,}024, 256 and 64 at the three page sizes. \emph{Mixed} routing allocates everything from one arena (or heap); \emph{isolated} routing allocates long-lived objects from a second one. In the baseline, the thread cache is bypassed and empty pages are purged immediately, enforcing Assumption~\ref{asm:retention}(b); robustness conditions relax these settings. Retained slabs are counted directly from the allocator's own per-arena counters, at request boundaries, during the \emph{trough window} (requests 400--599 and 1200--1399). A formula prediction passes if the mean over seeds is within 6\% or 2 slabs of it, using the measured $V$.
 
-\textbf{Workload.} Single-threaded ``requests'' allocate short-lived 256-byte objects and free all of them when the request ends. Load alternates between peak phases (400 requests of 16{,}384 objects each, about 4~MiB per request) and trough phases (400 requests of 64 objects). During peaks, each request allocates one long-lived 256-byte object with probability $p$, at a uniformly random position among its short-lived allocations; each long-lived object lives 600 requests, so the objects from a peak survive into the following trough and then expire. The footprint of a peak request is $F = 16{,}384/C$ slabs: 1{,}024, 256 and 64 for the three page sizes.
+\textbf{Trace replay.} An \texttt{LD\_PRELOAD} tracer records every allocation and free of a program, with a call-site identifier hashed from the stack and markers at phase boundaries sent by the workload. A replayer feeds the trace through jemalloc at the three page sizes under three routings: one arena, as the program ran; a second arena for allocations that are still alive at the next phase boundary (an oracle bound on what lifetime routing could save); and a second arena for call sites where most allocations are long-lived in that sense (what a programmer could do). For each size class we compare measured slabs $S$ with the packed minimum $\lceil N/C \rceil$ and the random-occupancy estimate $\textit{occ}(N, F)$, where $F$ is the most slabs the class has used, and summarize placement by a \emph{scatter index}, $(S - \text{packed})/(\text{random} - \text{packed})$: 0 when survivors are perfectly packed, 1 when they are scattered as if at random.
 
-\textbf{Routing.} In \emph{mixed} routing, short-lived and long-lived objects come from one jemalloc arena. In \emph{isolated} routing, long-lived objects come from a second arena.
-
-\textbf{Controls and measurement.} The thread cache is bypassed and empty pages are purged immediately, which enforces Assumption~\ref{asm:retention}(b); bookkeeping memory comes from \texttt{mmap}. Retained slabs are counted directly from jemalloc's per-arena count of active pages, sampled every 50 requests at request boundaries, after the request's short-lived objects have been freed. The \emph{trough window} is requests 400--599 and 1200--1399, before any long-lived object from the preceding peak expires. A formula prediction passes if the measured mean over seeds is within 6\% or 2 slabs of the prediction, whichever is larger, using the measured $V$.
-
-\subsection{Results on jemalloc}
+\subsection{Retention Follows Occupancy in Controlled Conditions}
 
 \begin{table}[h]
 \centering
@@ -490,29 +488,120 @@ The experiments test the retention bound (Theorem~\ref{thm:violation}), the occu
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\textwidth]{experiments/jemalloc-routing/results/fig_timeseries.png}
-\caption{Memory held between requests by the workload's arenas, $p = 0.1$. Mixed routing retains slabs pinned by long-lived objects through each trough and returns them as the objects expire; isolated routing holds little more than the long-lived data itself.}
-\label{fig:timeseries}
-\end{figure}
-
-\begin{figure}[t]
-\centering
 \includegraphics[width=0.62\textwidth]{experiments/jemalloc-routing/results/fig_collapse.png}
 \caption{Mixed routing, all three page sizes: retained slabs divided by $F$ against $V/F$. The points fall on the occupancy curve; for small $V/F$ they also follow the upper bound of Theorem~\ref{thm:violation}.}
 \label{fig:collapse}
 \end{figure}
 
+In the baseline, all 42 jemalloc cells pass (Table~\ref{tab:jemalloc}, Figure~\ref{fig:collapse}): for sparse long-lived objects retained slabs are close to $V$, the upper bound of Theorem~\ref{thm:violation}, and for dense ones they approach the footprint $F$. The estimate continued to hold with two threads (30 of 30 cells), four size classes (30 of 30) and exponential lifetimes (15 of 15), and on mimalloc (all 31 cells, within 3\%); at the same geometry the two allocators retained 31.0 slabs and 28.6 pages at $p = 0.1$, against predictions of about 30. Retention is bounded: it falls as long-lived objects expire and is rebuilt by the next peak, and with $p = 0$ it is zero in every run (Figure~\ref{fig:timeseries}). With every realistic allocator setting enabled at once (thread caches, default purging, threads, mixed sizes and exponential lifetimes), the estimate is accurate to roughly $\pm$20\% rather than a few percent (Appendix~\ref{app:jemalloc}). The occupancy estimate was adopted after an initial exploratory sweep, so the baseline confirms it; the robustness conditions and the mimalloc replication test it on conditions it was not fitted to.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{experiments/jemalloc-routing/results/fig_timeseries.png}
+\caption{Memory held between requests by the workload's arenas, $p = 0.1$. Mixed routing retains slabs pinned by long-lived objects through each trough and returns them as the objects expire; isolated routing holds little more than the long-lived data itself.}
+\label{fig:timeseries}
+\end{figure}
+
+\subsection{Amplification Grows With Granule Size}
+
+With sparse long-lived objects, mixed routing retains 15.6, 62 and 242 times the live long-lived bytes at 4, 16 and 64~KiB pages, close to the ratios of slab size to object size (16, 64 and 256). Amplification falls as $V$ approaches $F$, as the occupancy estimate predicts. Isolated routing keeps amplification near 1 once the long-lived objects fill a slab; with very few of them, isolation costs one partly empty slab, the open-granule term of Theorem~\ref{thm:drainable}. In the replayed Python trace of Section~\ref{sec:traces}, one arena retained 2.7 times as much as lifetime routing at 4~KiB and 4.5 times at 64~KiB.
+
+\subsection{Allocation Order Acts as Routing}
+
+Where long-lived objects are allocated within a unit of work decides where retention falls between the bounds of Theorem~\ref{thm:violation}. Allocated first in each request, they land in the oldest partly full slab and pack together: on jemalloc, 3.2 retained slabs at 4~KiB and $p = 0.1$, against about 40 for random placement, close to isolated routing with no change of arena; on mimalloc, one or two pages at every $p$. Allocated last, each lands in a fresh slab, up to the footprint: 400 retained slabs at 4~KiB and $p = 1$ on jemalloc, against 331 for random placement. In real programs this effect appears unprompted: SQLite and GCC allocate in an order that already packs their survivors (Section~\ref{sec:traces}).
+
+\subsection{Retained Slabs Become Resident Memory, After Housekeeping}
+
+Allocator housekeeping delays the release of retained memory. Thread caches hold freed objects, keeping their slabs active until allocation activity flushes them, and dirty pages wait to be purged; under jemalloc's default purging, a 12~s pause was not enough for every arena. Once caches are flushed and dirty pages purged, the difference in kernel RSS between mixed and isolated routing matches the retained-slab difference: within 4\% in a diagnostic run, in all 6 scored cells of a pre-registered replication on fresh seeds and all three page sizes, and within 3\% on mimalloc (Appendix~\ref{app:jemalloc} and~\ref{app:mimalloc}). Retained slabs are therefore memory the operating system sees, but retention can exceed the occupancy estimate for a while after long-lived objects die.
+
+\subsection{In Real Programs, Routing Pays Only When Its Conditions Hold}
+\label{sec:traces}
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}p{0.26\textwidth}lp{0.22\textwidth}p{0.30\textwidth}@{}}
+\toprule
+\textbf{Workload} & \textbf{Scatter} & \textbf{Per-site routing} & \textbf{Why} \\[-0.2em]
+\midrule
+Redis, random deletes & 1.00 & 0--4\% worse & survival not predictable at allocation \\
+SQLite \texttt{speedtest1} & 0.00 & 3--21\% worse & allocation order packs survivors \\
+GCC compiling \texttt{sqlite3.c} & 0.13--0.35 & 1--13\% worse (oracle: at most 2\% better) & allocation order mostly packs survivors \\
+Redis, long-lived connections & 0.00 & 1--10\% worse & short-lived footprint at most one slab per class \\
+nginx, keepalive connections & 0.00 & no change & long-lived pools in a size class of their own \\
+Python batch job (constructed) & 0.15--0.49 & 54--71\% better & large short-lived footprint in the same size class; predictable call sites \\
+\bottomrule
+\end{tabular}
+\caption{Six replayed workloads: scatter index of one-arena retention (at 4~KiB; for the Python job, the range over page sizes), and the change in retention during troughs under per-site routing, over the three page sizes. SQLite and GCC figures come from exploratory analysis. Details in Appendix~\ref{app:traces}.}
+\label{tab:traces}
+\end{table}
+
+Table~\ref{tab:traces} summarizes six replayed workloads on four programs. Real programs span the range between the bounds: Redis under random deletes sits at the random end, where the occupancy estimate matched its retention within 1\% at every page size, 3.5--4.2 times the packed minimum; the others sit at or near the packed end. In the five workloads that arose from ordinary use, lifetime routing recovered at most about 2\%, for three reasons: allocation order already packed survivors (SQLite, GCC); short-lived objects were too few at any moment, or in different size classes, to scatter the long-lived ones (Redis with connections, nginx); or survival was random and could not be predicted when objects were allocated (Redis under deletes), where only compaction, such as Redis's own active defragmentation, can help. Size classes act as a routing function of their own: objects of different sizes never share a slab.
+
+Routing can only pay where short-lived objects build a large footprint in the same size classes as predictable long-lived ones. The sixth workload was constructed to meet that condition, and admitted only after a pilot passed the check of Section~\ref{sec:check}: a batch job, run on CPython's interpreter and JSON parser with \texttt{PYTHONMALLOC=malloc}, that parses 500 JSON documents per peak, keeps them all alive, and after each parse creates a small summary record kept in a long-lived index. As predicted in advance, per-site routing cut trough retention by 54\%, 71\% and 63\% at 4, 16 and 64~KiB pages, and by 80--89\% in the records' size class; routing by actual lifetime cut it further. The occupancy estimate bounded one-arena retention, but its prediction of the size of the savings failed in both directions, because survivors were scattered less than at random. The workload is constructed, and bypassing pymalloc changes how a normal CPython process allocates, so this shows that routing pays when its conditions hold, not how often real programs create them.
+
+\subsection{Summary of the Evidence}
+
+Table~\ref{tab:evidence} lists every set of scored predictions, how many cells passed, and how the predictions were fixed before the runs. In total, 277 of 296 cells in the synthetic experiments pass. On real servers, 9 of 15 pass; the 6 failures are the predictions that routing would recover memory, in a workload that turned out to lack the short-lived footprint those predictions assume. In a gated workload that has that footprint, the routing predictions held and the savings-size predictions failed, 9 of 12 (Section~\ref{sec:traces} and Appendix~\ref{app:traces}). The precision of the occupancy estimate depends on conditions: within a few percent when allocator housekeeping is controlled, and within about 20\% when every realistic setting is combined.
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}p{0.34\textwidth}rp{0.44\textwidth}@{}}
+\toprule
+\textbf{Set} & \textbf{Pass} & \textbf{How the predictions were fixed} \\
+\midrule
+jemalloc baseline (C0) & 42 / 42 & written before the five-seed rerun; formula adopted after an exploratory sweep \\
+jemalloc robustness (C1--C6) & 164 / 171 & written before the runs; hash recorded, not committed \\
+mimalloc replication & 31 / 31 & committed before the runs \\
+jemalloc round 2 & 30 / 37 & committed before the runs \\
+jemalloc round 3 & 10 / 15 & committed before the runs; tolerances chosen after a diagnostic \\
+\midrule
+Total (synthetic experiments) & 277 / 296 & \\
+\midrule
+Trace replay, SQLite and GCC & 3 / 3, 3 not scorable & committed before tracing; the 3 passes are trivial (see Appendix~\ref{app:traces}) and are not counted \\
+Trace replay, servers & 9 / 15 & committed before the main traces; routing-pays and savings predictions failed in all 6 cells, in a workload that lacked the short-lived footprint they assume \\
+Trace replay, Python batch job & 9 / 12 & committed after a gated pilot, before the main trace; routing-pays predictions held, savings-size predictions failed \\
+\bottomrule
+\end{tabular}
+\caption{All scored predictions. Every failure is reported in Appendix~\ref{app:record} and in the experiment directories.}
+\label{tab:evidence}
+\end{table}
+
+\subsection{Limitations}
+\label{sec:limits}
+
 \begin{itemize}[leftmargin=*]
-\item \textbf{The occupancy estimate holds.} All 42 baseline cells with $p > 0$ pass (Table~\ref{tab:jemalloc}, Figure~\ref{fig:collapse}). For sparse long-lived objects, retained slabs are close to $V$, the upper bound of Theorem~\ref{thm:violation}; for dense ones they approach the footprint $F$.
-\item \textbf{Amplification grows with granule size.} With sparse long-lived objects, mixed routing retains 15.6, 62 and 242 times the live long-lived bytes at 4, 16 and 64~KiB pages, close to the ratios of slab size to object size (16, 64, 256). Amplification falls as $V$ approaches $F$, as the occupancy estimate predicts.
-\item \textbf{Isolated routing keeps amplification near 1}, once the long-lived objects fill a slab. With very few of them, isolation costs one partly empty slab: the open-granule term of Theorem~\ref{thm:drainable}.
-\item \textbf{Retention is bounded.} It falls as long-lived objects expire and is rebuilt by the next peak (Figure~\ref{fig:timeseries}). With $p = 0$, retention is zero in every run.
-\item \textbf{The cost appears when load falls.} In an exploratory run with steady peak load, mixed and isolated routing were indistinguishable, because later requests refill the free slots of pinned slabs.
+\item The workloads are synthetic. Placement, lifetimes and load shape are controlled, and in the random-placement conditions the occupancy estimate's uniformity assumption holds by construction.
+\item The 16~KiB and 64~KiB jemalloc results come from builds with larger allocator pages, run on an arm64 Linux virtual machine with 4~KiB kernel pages, not from kernels with larger pages; mimalloc was tested at one page size.
+\item The baseline conditions bypass the thread cache and purge immediately. With all realistic settings together, the active-page prediction largely held; resident memory tracked it once dirty pages were purged, but under default purging the time until that happens varies by arena, and thread caches delay the release of freed objects (Appendix~\ref{app:followup}). Retention can therefore exceed the occupancy prediction for a while after long-lived objects die, and even with caches flushed and pages purged, the estimate is accurate only to roughly $\pm$20\% under the combined settings (Appendix~\ref{app:followup}), against a few percent in controlled conditions.
+\item Six workloads on four programs were traced. Only one, constructed for the purpose, had a large footprint of short-lived objects in the same size classes as long-lived ones; there routing cut retention by 54--71\%. How often real programs create that condition is not known, and the occupancy formula did not predict the size of the savings. The trace replay is single-threaded and its oracle and per-site policies classify lifetimes using the whole trace.
 \end{itemize}
 
-The occupancy estimate was adopted as the prediction after an initial exploratory sweep. The baseline was then rerun with five seeds and scored against predictions written in advance, so it confirms the estimate rather than testing it independently. The robustness conditions and the mimalloc replication below are tests on conditions the estimate was not fitted to.
+\section{Future Work}
+\label{sec:future}
 
-\subsection{Robustness Conditions and Follow-up Rounds}
+\textbf{Experiments.} Survey real programs for the condition under which routing pays (a large short-lived footprint in the same size classes as predictable long-lived objects), using the pilot gate, to learn how common it is; and develop an estimate of the savings that accounts for partial scattering, since random occupancy only bounds them. Compare routing with compaction (for example Redis's active defragmentation) on workloads where survival cannot be predicted at allocation. Extend the measurements to kernels with 16~KiB and 64~KiB pages and to 2~MiB huge pages, and to allocators without explicit routing, where only allocation order and threads route objects. Under combined realistic settings, identify the sources of the remaining error, such as long-lived objects that survive several load cycles and the small footprints of individual size classes.
+
+\textbf{Attribution.} Granule-level tools show low occupancy but not which allocation pins a granule. Recording, for each retained granule, the allocation sites of its live objects and their overhang would distinguish near misses (an object freed shortly after the boundary, addressable by moving the boundary) from routing errors (an object outliving its granule by orders of magnitude). A prototype profiler along these lines is available at \url{https://github.com/blackwell-systems/drainability-profiler}; it has not yet been evaluated on production workloads.
+
+\textbf{Static checking.} Ownership and region type systems~\cite{tofte1997,jim2002} enforce restricted forms of scope-bounded allocation, which are sufficient conditions for drainability when scopes correspond to granules. Which routing disciplines can be checked statically, and at what cost in precision, is open.
+
+\textbf{Huge pages.} Quantify amplification when the granule relevant to returning memory is a 2~MiB or 1~GiB page, and the interaction between slab-level and page-level retention in layered allocators.
+
+\section{Conclusion}
+
+In a non-relocating allocator, a granule can be reclaimed at its boundary exactly when every allocation in it has been freed by then. When routing respects that condition, retained memory is bounded by the open granules and caches. When it does not, retained memory is still bounded, by the number of live overhanging allocations multiplied by the granule size. Where it falls within that bound is predicted by the occupancy of those allocations over the allocator's footprint, and depends on where in the allocation sequence they occur. The cost of misrouting a long-lived object is an amplification of its footprint by up to the ratio of granule size to object size, a ratio that grows with page and granule sizes. Unbounded growth requires a growing live population or an allocator that fails to reclaim granules that empty late. Experiments on jemalloc and mimalloc, with predictions written before the runs, agree with these results: within a few percent in controlled conditions, and within about 20\% with all realistic allocator settings combined, where thread caches and delayed purging add retention for a while after objects die. In traces of five real workloads, retention sat at or near the packed minimum except under random deletes, and lifetime-based routing recovered at most about 2\%: allocation order and size classes already kept long-lived objects apart from short-lived ones, or survival could not be predicted. In a workload constructed so that short-lived objects build a large footprint around predictable long-lived ones, routing cut retention by more than half, as predicted. The amplification the model describes is real; routing removes it when those conditions hold, and how often real programs create them remains to be shown.
+
+\appendix
+
+\section{Experimental Record}
+\label{app:record}
+
+This appendix records the experiments in the order they were run, with every prediction set, failure and abandoned design. Section~\ref{sec:empirical} summarizes the findings.
+
+\subsection{jemalloc: Robustness Conditions (Round 1)}
+\label{app:jemalloc}
 
 Before the robustness runs, a rule for each condition was written down, in terms of the measured $V$, together with the numbers it gives at the expected $V$. The runs were then scored against those rules without change. The predictions file was not committed to version control before these runs; its SHA-256 hash was recorded when it was written.
 
@@ -540,92 +629,40 @@ The placement rules in condition C4 were: allocated first, at most $\lceil V/C \
 
 The seven failures are as follows. With the thread cache on, the cache held up to 7 slabs beyond the occupancy prediction, not the predicted 3; the occupancy prediction itself remained within about 3\%. Under default purging at 4~KiB pages, the mixed--isolated difference in resident memory varied by up to 1~MiB across samples, against an active-page difference of about 150~KiB, so the effect was below the noise of the measurement; at 64~KiB, where the difference is about 2~MiB, resident memory tracked active pages within 15\% as predicted. With bursts at $p = 1$, the 3{,}200 long-lived objects occupy enough slots to enlarge the footprint beyond $F$, and retention exceeded the prediction by 11--16\%; replacing $F$ by $(16{,}384 + V)/C$ brings all three cells within about 6\%, but that correction was made after seeing the data.
 
+\textbf{Placement.} When long-lived objects were allocated first in a request, jemalloc placed them in the oldest pinned slab and they packed together: 3.2 retained slabs at 4~KiB and $p = 0.1$, against about 40 for random placement, close to isolated routing with no change of arena. When they were allocated last, each landed in a fresh slab until the cap: 400 retained slabs at 4~KiB and $p = 1$, against 331 for random placement. This is the behaviour Section~\ref{sec:steady} describes: the order of allocation within a shared arena acts as routing.
+
+\subsection{jemalloc: Follow-up Rounds and Diagnosis}
+\label{app:followup}
+
 \textbf{Round 2.} A second set of predictions was committed to version control before its runs. The burst correction, found after the fact above, was tested on burst sizes of 4, 16 and 32 (round 1 used 8): it passed 24 of 27 cells, against 13 of 27 for the uncorrected rule; the three failures, at 4~KiB with dense bursts spanning several slabs, exceeded the prediction by 8--18\%. With every realistic setting enabled at once (thread cache, default purging with a background thread, two threads, four size classes and exponential lifetimes), the occupancy prediction for the difference in active pages between mixed and isolated routing passed 5 of 6 cells; the failure missed the tolerance by under one slab, and at 64~KiB the measured difference ran 2--9 slabs above the prediction in every cell. Under these default settings, however, jemalloc's estimate of resident memory tracked the active-page difference in only 1 of 4 cells, deviating by $-33\%$ to $+15\%$ at 64~KiB. A follow-up diagnostic, run after these results and therefore not a confirmed prediction, traced both deviations to allocator housekeeping. jemalloc's background purging had not finished within the 12~s pause, unevenly across arenas, so unpurged dirty pages shifted the resident difference by several MiB; with an explicit purge, both jemalloc's resident estimate and kernel RSS matched the active-page difference within 4\%. And freed long-lived objects stayed in the shared thread cache during troughs, keeping their slabs active; with the caches flushed, the occupancy prediction for the active-page difference was within 3--6\% at 64~KiB.
 
 \textbf{Round 3.} A third set of predictions, committed before its runs but with tolerances chosen after the diagnostic, repeated that configuration (caches flushed and dirty pages purged at the pause, every realistic setting on) on fresh seeds and all three page sizes. Kernel RSS matched the active-page difference in all 6 cells where that difference was at least 1~MiB, so retained slabs do become resident memory once the allocator's housekeeping has run. The occupancy prediction, however, met its tolerance of 8\% or 3 slabs in only 4 of 9 cells, with deviations from $-20\%$ to $+15\%$; the 3--6\% agreement of the diagnosis did not replicate at that precision. Under the combined realistic settings, the estimate is accurate to roughly $\pm$20\%.
 
-\textbf{Placement.} When long-lived objects were allocated first in a request, jemalloc placed them in the oldest pinned slab and they packed together: 3.2 retained slabs at 4~KiB and $p = 0.1$, against about 40 for random placement, close to isolated routing with no change of arena. When they were allocated last, each landed in a fresh slab until the cap: 400 retained slabs at 4~KiB and $p = 1$, against 331 for random placement. This is the behaviour Section~\ref{sec:steady} describes: the order of allocation within a shared arena acts as routing.
-
-\subsection{Replication on mimalloc}
+\subsection{mimalloc Replication}
+\label{app:mimalloc}
 
 mimalloc 2.1.2 places small objects in 64~KiB pages, each holding 256 blocks of 256 bytes, the same geometry as the 64~KiB jemalloc build ($F = 64$). The workload was the same; mixed routing used one heap and isolated routing a second heap for long-lived objects, and pages holding live blocks were counted with \texttt{mi\_heap\_visit\_blocks}. Predictions for every condition were committed to version control after a smoke test with $p = 0$ only and before any run with long-lived objects.
 
 All 31 cells pass. Mixed retention followed occ$(V, F)$ within 3\% in all seven cells; the isolated long-lived heap held $\lceil V/256 \rceil$ pages and the request heap none; occupancy held at every trough sample with exponential lifetimes; and in the five cells where the predicted difference was at least 1~MiB, the difference in resident memory between mixed and isolated routing matched the retained-page difference times 64~KiB within 3\%. At $p = 0.1$, jemalloc retained 31.0 slabs and mimalloc 28.6 pages, against predictions of about 30. Exploratory placement runs, for which no prediction was made, showed the same effect as on jemalloc: allocated first, long-lived objects packed into one or two pages at every $p$; allocated last, each occupied its own page up to the cap.
 
-\subsection{Real Programs: Replayed Allocation Traces}
-\label{sec:traces}
-
-To see how real programs place long-lived objects, we recorded every allocation and free of three programs with an \texttt{LD\_PRELOAD} tracer, including a call-site identifier from the stack, and replayed each trace through jemalloc at the three page sizes. Three routings were compared: one arena, as the program ran; a second arena for allocations that the trace shows to live longer than a threshold $T$ (an upper bound on what lifetime routing could save); and a second arena for call sites where most allocations live longer than $T$ (what a programmer could do). For each size class we compare measured slabs $S$ with the packed minimum $\lceil N/C \rceil$ and the random-occupancy estimate $\textit{occ}(N, F)$, and summarize placement by a \emph{scatter index}, $(S - \text{packed})/(\text{random} - \text{packed})$: 0 when survivors are perfectly packed, 1 when they are scattered as if at random.
+\subsection{Trace Replay}
+\label{app:traces}
 
 \textbf{Redis} (development trace, exploratory): two cycles of loading 200{,}000 keys with 256-byte values and deleting about 90\% of them at random. At troughs, measured slabs matched random occupancy within 1\% at every page size (6{,}578 against 6{,}582 at 4~KiB; 438 against 439 at 64~KiB), 3.5--4.2 times the packed minimum. Surviving keys are a random subset of keys packed together at peak, which is the estimate's assumption. Neither routing reduced retention: deleted and surviving keys come from the same call sites and are equally long-lived when allocated, so no routing rule separates them. In this regime the remedy is compaction, such as Redis's own active defragmentation.
 
 \textbf{SQLite and GCC} (held out): predictions were committed before these programs were traced, but the pre-registered design proved uninformative. The sampling interval yielded only two samples for SQLite's short trace, whose single trough sample (the end of the run, with about one live slab) passes trivially; and GCC's live memory never fell below half of its peak, so it had no trough samples to score. Exploratory analysis shows SQLite \texttt{speedtest1} at the packed minimum (scatter index 0.00; random occupancy overestimates by up to 65\%) and GCC compiling \texttt{sqlite3.c} close to it (scatter index about 0.13--0.35). Neither benefits from isolation: oracle routing saved at most 2.2\% in GCC, and per-site routing was slightly worse than one arena in both, because of the second arena's own overhead.
 
-\textbf{Servers with long-lived connections} (pre-registered, committed before the main traces were recorded, after a pilot that was profiled but not replayed): intending a favourable case for routing, we traced Redis while 2{,}000 client connections opened gradually during peak GET traffic and stayed open through the trough, and nginx under the same connection pattern as a control. The tracer marked phase boundaries on a signal from the workload, so trough windows were exact. In the pilot, the per-site rule identified Redis's long-lived allocations almost perfectly. Even so, trough retention under one arena was already at the packed minimum (scatter index 0.00 at every page size), and per-site routing was 0.7--10\% worse than one arena. The predictions that routing saves at least 20\%, and that the occupancy formula predicts the savings within 25\%, failed in all 3 cells each. A check made after scoring shows why: during the peaks, short-lived objects in each size class numbered at most about 100 at any moment and fitted in a single slab, because each command's temporary objects are freed almost immediately. With a short-lived footprint of one slab per class, long-lived objects cannot be scattered, and the occupancy formula's assumption of a large footprint did not hold. The workload tested whether long-lived allocations come from predictable call sites (they do), but not the other condition for routing to pay; the pilot checked only the first. This is a limitation of the workload design rather than evidence that routing cannot pay. nginx was packed and unaffected by routing, as predicted for a design that already allocates from per-connection and per-request pools; its long-lived allocations (connection pools) fell in a size class that held no short-lived objects at all, so jemalloc's size classes already separated them. The upper-estimate prediction held in all 6 cells.
+\textbf{Servers with long-lived connections.} (pre-registered, committed before the main traces were recorded, after a pilot that was profiled but not replayed): intending a favourable case for routing, we traced Redis while 2{,}000 client connections opened gradually during peak GET traffic and stayed open through the trough, and nginx under the same connection pattern as a control. The tracer marked phase boundaries on a signal from the workload, so trough windows were exact. In the pilot, the per-site rule identified Redis's long-lived allocations almost perfectly. Even so, trough retention under one arena was already at the packed minimum (scatter index 0.00 at every page size), and per-site routing was 0.7--10\% worse than one arena. The predictions that routing saves at least 20\%, and that the occupancy formula predicts the savings within 25\%, failed in all 3 cells each. A check made after scoring shows why: during the peaks, short-lived objects in each size class numbered at most about 100 at any moment and fitted in a single slab, because each command's temporary objects are freed almost immediately. With a short-lived footprint of one slab per class, long-lived objects cannot be scattered, and the occupancy formula's assumption of a large footprint did not hold. The workload tested whether long-lived allocations come from predictable call sites (they do), but not the other condition for routing to pay; the pilot checked only the first. This is a limitation of the workload design rather than evidence that routing cannot pay. nginx was packed and unaffected by routing, as predicted for a design that already allocates from per-connection and per-request pools; its long-lived allocations (connection pools) fell in a size class that held no short-lived objects at all, so jemalloc's size classes already separated them. The upper-estimate prediction held in all 6 cells.
 
-Real programs therefore span the range between the bounds of Theorem~\ref{thm:violation}, but in the five workloads traced they sit at or near the packed end, except when survival is random. The occupancy estimate marks its upper end, reached when survival is random with respect to allocation order. In none of them does lifetime-based routing recover more than about 2\%, for three different reasons: allocation order already packed survivors (SQLite, GCC); short-lived objects were too few at any moment, or in different size classes, to scatter the long-lived ones (Redis with connections, nginx); or survival was random and could not be predicted at allocation (Redis under deletes). Size classes act as a routing function of their own: objects of different sizes never share a slab. The large savings in the synthetic experiments require a large footprint of short-lived objects in the same size classes as predictable long-lived objects, as in the worked example of Section~\ref{sec:discussion}. None of the traced workloads had that footprint, so they neither confirm nor rule out savings where it exists; how common it is in practice is open.
-
-\textbf{A workload with a large short-lived footprint} (pre-registered). Round 2 showed that routing can only pay if short-lived objects build a large footprint in the same size classes as predictable long-lived ones. For round 3, a pilot had to pass a gate on exactly those conditions (Section~\ref{sec:check}), computed from footprints and call-site profiles without looking at routing outcomes, before predictions were committed. Long-lived was defined as still alive at the next phase marker, because a threshold measured in events misclassified the temporaries of long batches. A Redis workload with large set unions failed the gate by construction (the temporary union cannot outgrow the long-lived sets it reads), and two Python configurations failed it before a third passed: a batch job, run on CPython's interpreter and JSON parser with \texttt{PYTHONMALLOC=malloc}, that parses 500 JSON documents per peak, keeps them all alive, and after each parse creates a small summary record kept in a long-lived index. In the pilot, the 893 records allocated in a peak needed 14 slabs packed, against a short-lived footprint of 3{,}797 slabs in their size class, and the call-site rule caught 86\% of long-lived allocations while misrouting 0.04\% of short-lived ones.
+\textbf{A workload with a large short-lived footprint} (pre-registered). The server traces showed that routing can only pay if short-lived objects build a large footprint in the same size classes as predictable long-lived ones. For this workload, a pilot had to pass a gate on exactly those conditions (Section~\ref{sec:check}), computed from footprints and call-site profiles without looking at routing outcomes, before predictions were committed. Long-lived was defined as still alive at the next phase marker, because a threshold measured in events misclassified the temporaries of long batches. A Redis workload with large set unions failed the gate by construction (the temporary union cannot outgrow the long-lived sets it reads), and two Python configurations failed it before a third passed: a batch job, run on CPython's interpreter and JSON parser with \texttt{PYTHONMALLOC=malloc}, that parses 500 JSON documents per peak, keeps them all alive, and after each parse creates a small summary record kept in a long-lived index. In the pilot, the 893 records allocated in a peak needed 14 slabs packed, against a short-lived footprint of 3{,}797 slabs in their size class, and the call-site rule caught 86\% of long-lived allocations while misrouting 0.04\% of short-lived ones.
 
 In the main trace, recorded after the predictions were committed, per-site routing cut trough retention by 54\%, 71\% and 63\% at 4, 16 and 64~KiB pages (1{,}207 to 561, 780 to 230, and 303 to 112 slabs), and by 80--89\% in the records' size class; routing by actual lifetime cut it further, to 450, 157 and 68 slabs. One arena retained 2.7 times as much as lifetime routing at 4~KiB and 4.5 times at 64~KiB, so the amplification grew with page size. The predictions that routing would cut the record class by at least half, cut the total by at least 10\%, and that one arena stays below 1.10 times random occupancy all held (9 of 9 cells). The prediction of the size of the savings from the occupancy formula failed in all 3 cells, in both directions: survivors were scattered less than at random (scatter index 0.15--0.49), so the formula overstated retention under one arena at 4~KiB and overstated the short-lived remainder under routing at 64~KiB. The workload is constructed, and bypassing pymalloc changes how a normal CPython process allocates, so this shows that routing pays when the conditions hold, not how often real programs create them.
-
-\subsection{Summary of the Evidence}
-
-Table~\ref{tab:evidence} lists every set of scored predictions, how many cells passed, and how the predictions were fixed before the runs. In total, 277 of 296 cells in the synthetic experiments pass. On real servers, 9 of 15 pass; the 6 failures are the predictions that routing would recover memory, in a workload that turned out to lack the short-lived footprint those predictions assume. In a gated workload that has that footprint, the routing predictions held and the savings-size predictions failed, 9 of 12 (Section~\ref{sec:traces}). The precision of the occupancy estimate depends on conditions: within a few percent when allocator housekeeping is controlled, and within about 20\% when every realistic setting is combined.
-
-\begin{table}[!ht]
-\centering
-\small
-\begin{tabular}{@{}p{0.34\textwidth}rp{0.44\textwidth}@{}}
-\toprule
-\textbf{Set} & \textbf{Pass} & \textbf{How the predictions were fixed} \\
-\midrule
-jemalloc baseline (C0) & 42 / 42 & written before the five-seed rerun; formula adopted after an exploratory sweep \\
-jemalloc robustness (C1--C6) & 164 / 171 & written before the runs; hash recorded, not committed \\
-mimalloc replication & 31 / 31 & committed before the runs \\
-jemalloc round 2 & 30 / 37 & committed before the runs \\
-jemalloc round 3 & 10 / 15 & committed before the runs; tolerances chosen after a diagnostic \\
-\midrule
-Total (synthetic experiments) & 277 / 296 & \\
-\midrule
-Trace replay, SQLite and GCC & 3 / 3, 3 not scorable & committed before tracing; the 3 passes are trivial (see Section~\ref{sec:traces}) and are not counted \\
-Trace replay, servers & 9 / 15 & committed before the main traces; routing-pays and savings predictions failed in all 6 cells, in a workload that lacked the short-lived footprint they assume \\
-Trace replay, Python batch job & 9 / 12 & committed after a gated pilot, before the main trace; routing-pays predictions held, savings-size predictions failed \\
-\bottomrule
-\end{tabular}
-\caption{All scored predictions. Every failure is reported in the text and in the experiment directories.}
-\label{tab:evidence}
-\end{table}
 
 \subsection{Experiments in Version 3}
 \label{sec:v3exp}
 
-Version~3 reported two experiments on a different allocator; on re-examination, neither exercised the mechanism it was intended to test. In the parametric sweep, the allocator never advanced or closed an epoch, so the measured growth reflected long-lived objects that were never freed rather than retained granules. The two-point comparison used runs of different lengths and an allocator counter rather than a count of retained granules. Both are superseded by the experiments above, which count retained granules directly; the original data remain in the repository for reference.
+Version~3 reported two experiments on a different allocator; on re-examination, neither exercised the mechanism it was intended to test. In the parametric sweep, the allocator never advanced or closed an epoch, so the measured growth reflected long-lived objects that were never freed rather than retained granules. The two-point comparison used runs of different lengths and an allocator counter rather than a count of retained granules. Both are superseded by the experiments in Section~\ref{sec:empirical}, which count retained granules directly; the original data remain in the repository for reference.
 
-\subsection{Limitations}
-\label{sec:limits}
-
-\begin{itemize}[leftmargin=*]
-\item The workloads are synthetic. Placement, lifetimes and load shape are controlled, and in the random-placement conditions the occupancy estimate's uniformity assumption holds by construction.
-\item The 16~KiB and 64~KiB jemalloc results come from builds with larger allocator pages, run on an arm64 Linux virtual machine with 4~KiB kernel pages, not from kernels with larger pages; mimalloc was tested at one page size.
-\item The baseline conditions bypass the thread cache and purge immediately. With all realistic settings together, the active-page prediction largely held; resident memory tracked it once dirty pages were purged, but under default purging the time until that happens varies by arena, and thread caches delay the release of freed objects (round 2 and its diagnosis). Retention can therefore exceed the occupancy prediction for a while after long-lived objects die, and even with caches flushed and pages purged, the estimate is accurate only to roughly $\pm$20\% under the combined settings (round 3), against a few percent in controlled conditions.
-\item Six workloads on four programs were traced. Only one, constructed for the purpose, had a large footprint of short-lived objects in the same size classes as long-lived ones; there routing cut retention by 54--71\%. How often real programs create that condition is not known, and the occupancy formula did not predict the size of the savings. The trace replay is single-threaded and its oracle and per-site policies classify lifetimes using the whole trace.
-\end{itemize}
-
-\section{Future Work}
-\label{sec:future}
-
-\textbf{Experiments.} Survey real programs for the condition under which routing pays (a large short-lived footprint in the same size classes as predictable long-lived objects), using the pilot gate, to learn how common it is; and develop an estimate of the savings that accounts for partial scattering, since random occupancy only bounds them. Compare routing with compaction (for example Redis's active defragmentation) on workloads where survival cannot be predicted at allocation. Extend the measurements to kernels with 16~KiB and 64~KiB pages and to 2~MiB huge pages, and to allocators without explicit routing, where only allocation order and threads route objects. Under combined realistic settings, identify the sources of the remaining error, such as long-lived objects that survive several load cycles and the small footprints of individual size classes.
-
-\textbf{Attribution.} Granule-level tools show low occupancy but not which allocation pins a granule. Recording, for each retained granule, the allocation sites of its live objects and their overhang would distinguish near misses (an object freed shortly after the boundary, addressable by moving the boundary) from routing errors (an object outliving its granule by orders of magnitude). A prototype profiler along these lines is available at \url{https://github.com/blackwell-systems/drainability-profiler}; it has not yet been evaluated on production workloads.
-
-\textbf{Static checking.} Ownership and region type systems~\cite{tofte1997,jim2002} enforce restricted forms of scope-bounded allocation, which are sufficient conditions for drainability when scopes correspond to granules. Which routing disciplines can be checked statically, and at what cost in precision, is open.
-
-\textbf{Huge pages.} Quantify amplification when the granule relevant to returning memory is a 2~MiB or 1~GiB page, and the interaction between slab-level and page-level retention in layered allocators.
-
-\section{Conclusion}
-
-In a non-relocating allocator, a granule can be reclaimed at its boundary exactly when every allocation in it has been freed by then. When routing respects that condition, retained memory is bounded by the open granules and caches. When it does not, retained memory is still bounded, by the number of live overhanging allocations multiplied by the granule size. Where it falls within that bound is predicted by the occupancy of those allocations over the allocator's footprint, and depends on where in the allocation sequence they occur. The cost of misrouting a long-lived object is an amplification of its footprint by up to the ratio of granule size to object size, a ratio that grows with page and granule sizes. Unbounded growth requires a growing live population or an allocator that fails to reclaim granules that empty late. Experiments on jemalloc and mimalloc, with predictions written before the runs, agree with these results: within a few percent in controlled conditions, and within about 20\% with all realistic allocator settings combined, where thread caches and delayed purging add retention for a while after objects die. In traces of five real workloads, retention sat at or near the packed minimum except under random deletes, and lifetime-based routing recovered at most about 2\%: allocation order and size classes already kept long-lived objects apart from short-lived ones, or survival could not be predicted. In a workload constructed so that short-lived objects build a large footprint around predictable long-lived ones, routing cut retention by more than half, as predicted. The amplification the model describes is real; routing removes it when those conditions hold, and how often real programs create them remains to be shown.
 
 \section*{Changes from Version 3}
 
