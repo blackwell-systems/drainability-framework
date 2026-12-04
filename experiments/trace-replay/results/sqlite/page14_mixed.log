@@ -1,0 +1,1 @@
+# trace=traces/sqlite.8.bin mode=mixed T=10844 site_frac=0.5 events=216891 allocs=108446 unmatched_frees=0 sites=347 long_sites=62 jemalloc_page=16384

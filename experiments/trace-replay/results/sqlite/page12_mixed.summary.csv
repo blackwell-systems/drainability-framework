@@ -1,0 +1,4 @@
+event,live_bytes,live_objs,arenaA_pactive,arenaB_pactive,allocated,active
+0,0,0,0,0,31027840,31072256
+200000,2187040,592,669,0,33502784,33775616
+216891,4096,1,1,0,30959072,31039488

@@ -1,0 +1,1 @@
+# trace=traces/gcc.11.bin mode=oracle T=1841673 site_frac=0.5 events=36833476 allocs=18456284 unmatched_frees=0 sites=29857 long_sites=7047 jemalloc_page=65536
