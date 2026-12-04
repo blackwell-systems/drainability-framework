@@ -32,9 +32,11 @@ This paper isolates the condition under which that does not happen, which we cal
 
 - Experiments on two production allocators, jemalloc and mimalloc, with routing as the only variable and predictions written before the runs. They support the bounds, show the occupancy estimate to be accurate within a few percent in controlled conditions and within about 20% with all realistic allocator settings combined, and show that allocation order within a request acts as routing. Replayed allocation traces of five real workloads show where real programs fall within the bounds, that lifetime routing recovers little unless short-lived objects build a large footprint in the same size classes as long-lived ones, and that it recovers most of the retention when they do (Section 8).
 
+- A check, computable from a single allocation trace, of whether lifetime routing can reduce a given program’s retention, without trying the routing: whether short-lived objects build a large footprint in the same size classes as the long-lived ones, and whether the long-lived ones come from predictable call sites (Section 6.3).
+
 - A discussion of remedies, including routing, granule sizing, and allocator configuration, and of how the model does and does not apply to RCU and related techniques (Section 6).
 
-**Scope.** The framework applies to allocators that do not relocate live objects across granules. Compacting collectors can evacuate live objects and are outside its scope (Section 6.4). The experiments use synthetic workloads; no production service has been measured (Section 8.8).
+**Scope.** The framework applies to allocators that do not relocate live objects across granules. Compacting collectors can evacuate live objects and are outside its scope (Section 6.5). The experiments use synthetic workloads; no production service has been measured (Section 8.8).
 
 ## 2. Model
 
@@ -240,7 +242,23 @@ The remedy is a routing change: allocate connection objects from a connection-sc
         process(req);
     }   // req_arena reset: drainable
 
-### 6.3 RCU, Epoch-Based Reclamation, and Deferred Freeing
+### 6.3 Checking Whether Routing Will Pay
+
+Routing reduces retention only under two conditions, and both can be checked from one allocation trace before changing any code. The procedure below is the gate used in Section 8.5; the tools are in the `experiments/trace-replay` directory of the accompanying repository.
+
+1.  **Record a trace** of every allocation and free, with a call-site identifier taken from the stack, while the program runs a representative load that rises and falls. Mark the phase boundaries (for example, the end of a burst of work).
+
+2.  **Classify** an allocation as long-lived if it is still alive at the next phase boundary after it was made. A threshold measured in time or events can misclassify the temporaries of long units of work.
+
+3.  **Footprint check.** For the size classes that hold most of the long-lived objects allocated during busy phases, compare the largest number of slabs the short-lived objects occupy during those phases with the number of slabs the long-lived objects would need if packed. If the ratio is small, the long-lived objects cannot be scattered and routing has nothing to recover; if the long-lived objects fall in size classes the short-lived ones do not use, the allocator’s size classes already separate them.
+
+4.  **Predictability check.** Measure what fraction of long-lived allocations a per-call-site rule would route correctly, and what fraction of short-lived allocations it would misroute. If survival is not predictable at the call site, as when a cache evicts or deletes entries at random, routing cannot separate the objects; compaction or smaller granules are the remaining options.
+
+5.  **If both checks pass,** route the long-lived call sites to their own arena or heap (in jemalloc, `arenas.create` and `MALLOCX_ARENA`; in mimalloc, `mi_heap_new`), or allocate those objects at the start of each unit of work, which in allocators that fill the oldest partly full slab first packs them without a separate arena (Section 8). Random occupancy, $`\textit{occ}(V, F)`$ per size class, bounds the retention that one arena incurs; the actual savings can be smaller, because real survivors are often less scattered than at random.
+
+The thresholds used in this report (a footprint at least 10 times the packed size of the long-lived objects; at least 80% of long-lived allocations caught and at most 5% of short-lived ones misrouted) are working values chosen for the experiments, not derived limits. In the six traced workloads, the one that passed both checks gained 54–71% from routing, and the five that did not gained at most about 2%.
+
+### 6.4 RCU, Epoch-Based Reclamation, and Deferred Freeing
 
 EBR is a family of techniques for implementing read-copy update (RCU) \[26, 27, 5, 9\], and RCU is used for much more than memory reclamation \[19, 20\]. In RCU, what delays the end of a grace period is a reader in a read-side critical section, not an allocation routed to a granule. A reader that never exits its critical section is a bug, whereas an allocation that is never freed may be entirely legitimate. And a stalled reader delays the completion of the grace period, and with it the reclamation of everything waiting on that and later grace periods; it postpones boundaries rather than pinning one granule. The drainability model takes boundaries as given, so stalled readers are outside it.
 
@@ -248,11 +266,11 @@ We suggest, as a modelling conjecture we have not checked against any RCU implem
 
 Closer analogues to the drainability setting are reference counting and hazard pointers \[21\]. There, holding a reference indefinitely can be legitimate, and a long-held reference keeps its object, and therefore its granule, alive. Theorem 3 then bounds the resulting retention by the number of long-held references multiplied by the granule size.
 
-### 6.4 Relationship to Compacting Collection
+### 6.5 Relationship to Compacting Collection
 
 Compacting and relocating generational collectors can move live objects out of a granule and reclaim it, so a granule need not be drainable to be reclaimed. Generational collectors do this when they promote survivors from a young generation. Drainability is therefore a condition for reclamation in non-relocating systems specifically: those with raw pointers, foreign-function interfaces, or latency constraints that rule out moving objects.
 
-### 6.5 Relationship to Fragmentation
+### 6.6 Relationship to Fragmentation
 
 “Fragmentation” covers several phenomena: internal fragmentation (unused space within an allocated block), external fragmentation (free memory that cannot satisfy a request because it is not contiguous), and the retention of partially occupied granules studied here. Robson’s bounds \[24, 25\] concern the second; drainability concerns the third. A system can satisfy every allocation request while holding many partially occupied granules, and vice versa. Johnstone and Wilson \[12\] found practical fragmentation far below Robson’s worst case; we expect, but have not shown, that practical structural retention is similarly driven by how well routing follows lifetimes.
 
@@ -268,7 +286,7 @@ Compacting and relocating generational collectors can move live objects out of a
 
 **Physical memory reclamation.** Mesh \[23\] merges partially occupied virtual pages with non-overlapping contents onto a single physical page, reducing the physical cost of pinned granules without moving objects at the virtual level. TEMERAIRE \[10, 28\] makes TCMalloc hugepage-aware and releases parts of mostly-empty huge pages only as a last resort, so the huge page comes close to being a granule in the sense of this report, with the larger amplification that implies (Section 4.4).
 
-**Safe memory reclamation.** Hart et al. \[9\] compare quiescent-state-based reclamation, EBR, and hazard pointers. See Section 6.3 for how these relate to the model.
+**Safe memory reclamation.** Hart et al. \[9\] compare quiescent-state-based reclamation, EBR, and hazard pointers. See Section 6.4 for how these relate to the model.
 
 **Fragmentation theory.** See Robson \[24, 25\] and Johnstone and Wilson \[12\], discussed above.
 
@@ -368,7 +386,7 @@ To see how real programs place long-lived objects, we recorded every allocation 
 
 Real programs therefore span the range between the bounds of Theorem 3, but in the five workloads traced they sit at or near the packed end, except when survival is random. The occupancy estimate marks its upper end, reached when survival is random with respect to allocation order. In none of them does lifetime-based routing recover more than about 2%, for three different reasons: allocation order already packed survivors (SQLite, GCC); short-lived objects were too few at any moment, or in different size classes, to scatter the long-lived ones (Redis with connections, nginx); or survival was random and could not be predicted at allocation (Redis under deletes). Size classes act as a routing function of their own: objects of different sizes never share a slab. The large savings in the synthetic experiments require a large footprint of short-lived objects in the same size classes as predictable long-lived objects, as in the worked example of Section 6. None of the traced workloads had that footprint, so they neither confirm nor rule out savings where it exists; how common it is in practice is open.
 
-**A workload with a large short-lived footprint** (pre-registered). Round 2 showed that routing can only pay if short-lived objects build a large footprint in the same size classes as predictable long-lived ones. For round 3, a pilot had to pass a gate on exactly those conditions, computed from footprints and call-site profiles without looking at routing outcomes, before predictions were committed. Long-lived was defined as still alive at the next phase marker, because a threshold measured in events misclassified the temporaries of long batches. A Redis workload with large set unions failed the gate by construction (the temporary union cannot outgrow the long-lived sets it reads), and two Python configurations failed it before a third passed: a batch job, run on CPython’s interpreter and JSON parser with `PYTHONMALLOC=malloc`, that parses 500 JSON documents per peak, keeps them all alive, and after each parse creates a small summary record kept in a long-lived index. In the pilot, the 893 records allocated in a peak needed 14 slabs packed, against a short-lived footprint of 3,797 slabs in their size class, and the call-site rule caught 86% of long-lived allocations while misrouting 0.04% of short-lived ones.
+**A workload with a large short-lived footprint** (pre-registered). Round 2 showed that routing can only pay if short-lived objects build a large footprint in the same size classes as predictable long-lived ones. For round 3, a pilot had to pass a gate on exactly those conditions (Section 6.3), computed from footprints and call-site profiles without looking at routing outcomes, before predictions were committed. Long-lived was defined as still alive at the next phase marker, because a threshold measured in events misclassified the temporaries of long batches. A Redis workload with large set unions failed the gate by construction (the temporary union cannot outgrow the long-lived sets it reads), and two Python configurations failed it before a third passed: a batch job, run on CPython’s interpreter and JSON parser with `PYTHONMALLOC=malloc`, that parses 500 JSON documents per peak, keeps them all alive, and after each parse creates a small summary record kept in a long-lived index. In the pilot, the 893 records allocated in a peak needed 14 slabs packed, against a short-lived footprint of 3,797 slabs in their size class, and the call-site rule caught 86% of long-lived allocations while misrouting 0.04% of short-lived ones.
 
 In the main trace, recorded after the predictions were committed, per-site routing cut trough retention by 54%, 71% and 63% at 4, 16 and 64 KiB pages (1,207 to 561, 780 to 230, and 303 to 112 slabs), and by 80–89% in the records’ size class; routing by actual lifetime cut it further, to 450, 157 and 68 slabs. One arena retained 2.7 times as much as lifetime routing at 4 KiB and 4.5 times at 64 KiB, so the amplification grew with page size. The predictions that routing would cut the record class by at least half, cut the total by at least 10%, and that one arena stays below 1.10 times random occupancy all held (9 of 9 cells). The prediction of the size of the savings from the occupancy formula failed in all 3 cells, in both directions: survivors were scattered less than at random (scatter index 0.15–0.49), so the formula overstated retention under one arena at 4 KiB and overstated the short-lived remainder under routing at 64 KiB. The workload is constructed, and bypassing pymalloc changes how a normal CPython process allocates, so this shows that routing pays when the conditions hold, not how often real programs create them.
 
@@ -424,13 +442,15 @@ In a non-relocating allocator, a granule can be reclaimed at its boundary exactl
 
 - Replaced the Pinning Growth Theorem (linear lower bound) with Theorem 3 (retention bounded by live overhanging allocations); the former result is kept only as Proposition 1. Removed the claim of a sharp bounded/unbounded dichotomy and the claim that drainability is necessary and sufficient for bounded retention.
 
+- Added a check, from one allocation trace, of whether routing can pay for a given program (Section 6.3).
+
 - Added the occupancy estimate, the observation that placement acts as routing, transient analysis, and the amplification factor with its dependence on load shape (Sections 4.3 and 4.4).
 
 - Defined the reclaim boundary operationally (Section 2.2); defined $`\textit{allocs}(g)`$ before use; defined the violation fraction.
 
 - Made the cache bound depend on the number of CPUs or threads; added Assumption 1(b).
 
-- Revised the discussion of EBR and RCU: EBR is treated as a family of RCU implementation techniques, and stalled readers as outside the model (Section 6.3).
+- Revised the discussion of EBR and RCU: EBR is treated as a family of RCU implementation techniques, and stalled readers as outside the model (Section 6.4).
 
 - Revised the discussion of diagnosis and remedies: granule-level tools such as `/proc/slabinfo` show the symptom, and configuration that changes routing or slab size can change retention (Section 5). Renamed “structural leak” to “structural retention”.
 
