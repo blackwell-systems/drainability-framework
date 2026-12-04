@@ -72,24 +72,50 @@ turned out to be uninformative:
 
 See `results/HELDOUT.md` and `results/redis/SUMMARY.txt`.
 
+## Round 2: servers with long-lived connections (pre-registered)
+
+`PREDICTIONS-2.md` was committed (`3f8a299`) before the main traces were
+recorded. A pilot run of each workload was profiled (not replayed) first. The
+tracer now writes phase markers on a signal from the workload script, so trough
+windows are exact, and forked children (nginx's worker) get their own trace
+files. Results: `results/SERVERS.md`. **9 of 15 cells pass.**
+
+- **Redis with client connections:** 2,000 client connections open gradually
+  during peak GET traffic and stay open through the trough. The call-site rule
+  identifies the long-lived allocations almost perfectly (pilot profile), so
+  routing had every chance to pay. It did not: trough retention under one arena
+  was already at the packed minimum (scatter index 0.00 at every page size),
+  and per-site routing was 0.7-10% worse because of the second arena's
+  overhead. P2 (savings of at least 20%) failed in 3 of 3 cells, and P4 (the
+  formula's predicted savings within ±25%) failed in 3 of 3: the formula
+  predicted savings of 152, 40 and 2 slabs, against measured changes of −12 to
+  −14. The short-lived traffic never builds a large footprint (each command's
+  temporary objects are freed and their slots reused at once), so the
+  long-lived objects fill their own slabs.
+- **nginx (control):** packed (scatter index 0.00) and unaffected by routing,
+  as predicted (P3, 3 of 3). Its per-connection and per-request pools already
+  route by lifetime.
+- **P1 (occupancy as an upper estimate):** 6 of 6.
+
 ## What this shows
 
-Real programs span the whole range between the bounds: Redis at the random
-end, GCC near the packed end, SQLite at the packed minimum. The occupancy
+Across five real workloads, retention was at or near the packed minimum in
+four (SQLite, GCC, Redis with client connections, nginx) and at the
+random-occupancy estimate in one (Redis under random deletes). The occupancy
 formula is an upper estimate of placement-driven retention, accurate when
-survival is random with respect to allocation order. In these three programs,
-lifetime-based routing recovers almost nothing: in SQLite and GCC because
-allocation order already packs survivors, and in Redis because survival is not
-predictable when objects are allocated. The large savings from routing seen in
-the synthetic experiments need long-lived objects that are predictable at
-allocation and scattered among short-lived ones; none of these programs shows
-that pattern.
+survival is random with respect to allocation order. In none of the
+five did lifetime-based routing recover more than about 2%: where allocation
+order already packs survivors, there is nothing to recover; where survival is
+random (Redis under deletes), no routing rule can predict it. The large savings
+in the synthetic experiments need a large footprint of short-lived objects with
+predictable long-lived objects scattered through it; none of these workloads
+produced that, including a server designed to test it.
 
 ## Limitations
 
-- Three programs, one workload each. Server workloads with long-lived
-  per-connection or per-session state among per-request allocations (the
-  pattern the paper's worked example describes) were not traced.
+- Five workloads on four programs. Workloads with large transient footprints
+  (for example request handling that builds large temporary structures) were
+  not traced.
 - The replay is single-threaded and bypasses the thread cache; realloc is
   replayed as free plus allocate.
 - The oracle and site policies use the full trace to classify lifetimes.
@@ -100,7 +126,9 @@ that pattern.
 docker build -t drain-trace .
 docker run --rm -v "$PWD":/work drain-trace sh -c './build.sh && ./trace_redis.sh && ./trace_heldout.sh'
 docker run --rm -v "$PWD":/work drain-trace sh -c './replay_all.sh traces/redis.30.bin redis 1000000 && ./replay_heldout.sh'
-python3 analyze_trace.py results/redis 0.5 && python3 score_heldout.py
+docker run --rm --ulimit nofile=65536:65536 -v "$PWD":/work drain-trace ./trace_servers.sh
+docker run --rm -v "$PWD":/work drain-trace ./replay_servers.sh
+python3 analyze_trace.py results/redis 0.5 && python3 score_heldout.py && python3 score_servers.py
 ```
 
 Trace files (up to about 1.2 GB) are not committed; the scripts regenerate

@@ -1,0 +1,1 @@
+# trace=traces/main_nginx.56.bin mode=mixed T=138365 site_frac=0.5 events=2767302 allocs=1382657 unmatched_frees=1987 sites=15 long_sites=6 jemalloc_page=4096

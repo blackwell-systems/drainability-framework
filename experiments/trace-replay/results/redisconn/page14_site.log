@@ -1,0 +1,1 @@
+# trace=traces/main_redisconn.29.bin mode=site T=985146 site_frac=0.5 events=19702936 allocs=9985344 unmatched_frees=0 sites=1050 long_sites=900 jemalloc_page=16384
