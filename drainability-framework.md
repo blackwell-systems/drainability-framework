@@ -228,7 +228,7 @@ Consider an HTTP service that allocates each request’s objects from a per-requ
 
 Each arena that serves a new connection is pinned until that connection closes. With $`N`$ concurrent connections that were allocated this way, retention is about $`N \times 64`$ KiB, against $`N \times 512`$ bytes of live connection data: an amplification of 128. At 10,000 connections that is about 625 MiB of retained arenas holding about 5 MiB of live data. Resident memory tracks the number of open connections, not the request rate, and plateaus when the connection count does. Every object is freed eventually, so object-level leak detectors report nothing, while the heap profile shows live data far below resident memory.
 
-The remedy is a routing change: allocate connection objects from a connection-scoped arena (or a dedicated slab cache), so that every request arena drains at reset.
+The remedy is a routing change: allocate connection objects from a connection-scoped arena (or a dedicated slab cache), so that every request arena drains at reset. The example is constructed to show the mechanism: it assumes per-request arenas large enough that each one pinned by a connection object is costly. The servers traced in Section 8.5 did not show this pattern; there, long-lived connection state ended up packed without any routing change.
 
     fn accept_connection(conn_arena: &Arena) {
         let conn = conn_arena.alloc::<ConnMetadata>();
