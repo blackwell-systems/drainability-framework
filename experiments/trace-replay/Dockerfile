@@ -1,6 +1,7 @@
 # Trace-replay environment: allocation tracer, jemalloc 5.3.0 at three page
 # sizes, and the traced programs (Redis 7.2.5 built with libc malloc so the
-# tracer can see its allocations; SQLite 3.46.1 speedtest1; Python 3.12).
+# tracer can see its allocations; SQLite 3.46.1 speedtest1; Python 3.12;
+# nginx and the wrk load generator from Ubuntu packages).
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       build-essential ca-certificates curl bzip2 unzip binutils pkg-config \
@@ -23,4 +24,6 @@ RUN mkdir -p /src/sqlite && cd /src/sqlite \
     && curl -fsSL -o speedtest1.c https://raw.githubusercontent.com/sqlite/sqlite/version-3.46.1/test/speedtest1.c \
     && gcc -O2 -I sqlite-amalgamation-3460100 -o /usr/local/bin/speedtest1 speedtest1.c \
          sqlite-amalgamation-3460100/sqlite3.c -lpthread -ldl -lm
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx wrk \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /work

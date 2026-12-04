@@ -12,8 +12,11 @@
  *                allocations live longer than T go to a second arena (what a
  *                programmer could do by routing at the call site)
  *
- * Usage: replay trace=PATH mode=mixed|oracle|site T=EVENTS site_frac=0.5
+ * Usage: replay trace=PATH mode=mixed|oracle|site|profile T=EVENTS site_frac=0.5
  *               sample=EVENTS out=PREFIX
+ * sample=0 means about 200 samples across the trace. Phase markers ('M'
+ * records) set the current phase, which each summary row carries, and a
+ * sample is also taken at every marker.
  * Writes PREFIX.summary.csv (one row per sample) and PREFIX.bins.csv (one row
  * per sample, arena and small size class with live objects or slabs).
  * Run with MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0.
@@ -116,7 +119,7 @@ int main(int argc, char **argv) {
     const char *mode = arg(argc, argv, "mode", "mixed");
     uint64_t T = strtoull(arg(argc, argv, "T", "1000000"), NULL, 10);
     double site_frac = atof(arg(argc, argv, "site_frac", "0.5"));
-    uint64_t sample = strtoull(arg(argc, argv, "sample", "100000"), NULL, 10);
+    uint64_t sample = strtoull(arg(argc, argv, "sample", "0"), NULL, 10);
     const char *out = arg(argc, argv, "out", "replay");
     int m_oracle = !strcmp(mode, "oracle"), m_site = !strcmp(mode, "site");
     if (!path || (!m_oracle && !m_site && strcmp(mode, "mixed") && strcmp(mode, "profile"))) {
@@ -128,6 +131,7 @@ int main(int argc, char **argv) {
     if (fd < 0) { perror("open"); return 1; }
     struct stat st; fstat(fd, &st);
     uint64_t nev = (uint64_t)st.st_size / sizeof(rec_t);
+    if (sample == 0) sample = nev / 200 ? nev / 200 : 1;
     const rec_t *ev = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (ev == MAP_FAILED) { perror("mmap"); return 1; }
 
@@ -144,6 +148,7 @@ int main(int argc, char **argv) {
     uint32_t na = 0;
     uint64_t unmatched_frees = 0;
     for (uint64_t i = 0; i < nev; i++) {
+        if (ev[i].op == 'M') { free_of[i] = NONE; continue; }
         if (ev[i].op == 'A') {
             birth[na] = i; death[na] = nev;  /* never freed: lives to the end */
             map_put(ev[i].ptr, na);
@@ -234,21 +239,24 @@ int main(int argc, char **argv) {
     snprintf(fn, sizeof(fn), "%s.bins.csv", out);
     FILE *fb = fopen(fn, "w");
     if (!rp || !rarena || !fs || !fb) { fprintf(stderr, "setup failed\n"); return 1; }
-    fprintf(fs, "event,live_bytes,live_objs,arenaA_pactive,arenaB_pactive,allocated,active\n");
+    fprintf(fs, "event,phase,live_bytes,live_objs,arenaA_pactive,arenaB_pactive,allocated,active\n");
+    unsigned phase = 0;
     fprintf(fb, "event,arena,size,nregs,curslabs,curregs\n");
     uint64_t live_bytes = 0, live_objs = 0;
     uint64_t *rsize = malloc((size_t)na * sizeof(uint64_t));
     size_t page = rd("arenas.page");
 
     for (uint64_t i = 0; i <= nev; i++) {
-        if (i % sample == 0 || i == nev) {
+        int at_marker = 0;
+        if (i < nev && ev[i].op == 'M') { phase = (unsigned)ev[i].size; at_marker = 1; }
+        if (i % sample == 0 || i == nev || at_marker) {
             uint64_t e = 1; size_t esz = sizeof(e);
             mallctl("epoch", &e, &esz, &e, esz);
             char nm[96];
             snprintf(nm, sizeof(nm), "stats.arenas.%u.pactive", arenaA); size_t pa = rd(nm);
             size_t pb = 0;
             if (arenaB != arenaA) { snprintf(nm, sizeof(nm), "stats.arenas.%u.pactive", arenaB); pb = rd(nm); }
-            fprintf(fs, "%llu,%llu,%llu,%zu,%zu,%zu,%zu\n", (unsigned long long)i, (unsigned long long)live_bytes,
+            fprintf(fs, "%llu,%u,%llu,%llu,%zu,%zu,%zu,%zu\n", (unsigned long long)i, phase, (unsigned long long)live_bytes,
                     (unsigned long long)live_objs, pa, pb, rd("stats.allocated"), rd("stats.active"));
             unsigned ars[2] = {arenaA, arenaB};
             for (int k = 0; k < (arenaB != arenaA ? 2 : 1); k++)
@@ -261,6 +269,7 @@ int main(int argc, char **argv) {
                 }
         }
         if (i == nev) break;
+        if (at_marker) continue;
         uint32_t a = free_of[i];
         if (ev[i].op == 'A') {
             int toB = 0;

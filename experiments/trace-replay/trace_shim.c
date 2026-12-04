@@ -12,8 +12,15 @@
  *                return addresses) and <prefix>.<pid>.maps (/proc/self/maps)
  *   TRACE_DEPTH  stack frames hashed into the site id (default 6)
  *
+ * Phase markers: each SIGRTMIN+3 delivered to the process increments a
+ * counter; the next recorded event is preceded by an 'M' record whose size
+ * field holds the marker number (1, 2, ...). The handler only increments an
+ * atomic counter, so it never takes the trace lock.
+ *
+ * Forked children start their own trace file (<prefix>.<childpid>.bin).
+ *
  * Record format (little-endian, 32 bytes):
- *   uint8  op        'A' allocate, 'F' free
+ *   uint8  op        'A' allocate, 'F' free, 'M' phase marker
  *   uint8  pad[3]
  *   uint32 tid
  *   uint64 ptr
@@ -25,6 +32,8 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +72,8 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static rec_t buf[BUF_RECS];
 static size_t nbuf;
 static char prefix[512] = "/tmp/trace";
+static atomic_uint markers_raised;
+static unsigned markers_written;
 
 /* Site table: open addressing, site hash -> frames. */
 #define SITE_CAP (1 << 16)
@@ -140,6 +151,16 @@ static void record(uint8_t op, void *p, size_t size, int want_site) {
     r.ptr = (uint64_t)(uintptr_t)p;
     r.size = size;
     pthread_mutex_lock(&lock);
+    unsigned raised = atomic_load(&markers_raised);
+    while (markers_written < raised) {
+        rec_t mk;
+        memset(&mk, 0, sizeof(mk));
+        mk.op = 'M';
+        mk.tid = r.tid;
+        mk.size = ++markers_written;
+        buf[nbuf++] = mk;
+        if (nbuf == BUF_RECS) flush_locked();
+    }
     if (want_site) site = site_of();
     r.site = site;
     buf[nbuf++] = r;
@@ -195,9 +216,29 @@ __attribute__((destructor)) static void fini(void) {
     if (out) fclose(out);
 }
 
-/* After fork, the child must not share the parent's file: stop tracing it. */
-static void atfork_child(void) { active = 0; }
-__attribute__((constructor(200))) static void reg_fork(void) { pthread_atfork(NULL, NULL, atfork_child); }
+static void on_marker(int sig) { (void)sig; atomic_fetch_add(&markers_raised, 1); }
+
+/* Hold the trace lock across fork so the buffer is consistent; in the child,
+ * drop the parent's buffered records and start the child's own file. */
+static void atfork_prepare(void) { pthread_mutex_lock(&lock); }
+static void atfork_parent(void) { pthread_mutex_unlock(&lock); }
+static void atfork_child(void) {
+    nbuf = 0;
+    if (out_fd >= 0) close(out_fd);
+    char path[640];
+    snprintf(path, sizeof(path), "%s.%d.bin", prefix, (int)getpid());
+    out_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) active = 0;
+    pthread_mutex_init(&lock, NULL);
+}
+__attribute__((constructor(200))) static void reg_fork(void) {
+    pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_marker;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGRTMIN + 3, &sa, NULL);
+}
 
 void *malloc(size_t n) {
     if (!real_malloc) { resolve(); if (!real_malloc) return boot_alloc(n); }
