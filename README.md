@@ -14,8 +14,6 @@ Retention is bounded: retained granules never outnumber the live allocations tha
 
 On jemalloc (4, 16 and 64 KiB pages) and mimalloc, with routing as the only variable, retained slabs follow the occupancy estimate, within a few percent in controlled conditions and about 20% with all realistic settings combined; amplification reached about 16$`\times`$, 62$`\times`$ and 240$`\times`$ at the three page sizes, and 277 of 296 predictions written before the runs held. The order of allocation within a unit of work acts as routing. In replayed traces of real programs, retention sat at the packed minimum unless survival was random (Redis under deletes, within 1% of the estimate), and lifetime routing recovered at most about 2%. It pays only when short-lived objects build a large footprint in the long-lived objects’ size classes: in a CPython batch job constructed to meet that condition, routing cut retention by 54–71%, as predicted. We give a check, computable from one allocation trace, of whether a program meets it; none of six further real workloads did.
 
-> **Revision note (version 4).** This version revises the central result of version 3, which stated that lifetime-misaligned routing makes retained memory grow without bound. With finite lifetimes, retention is bounded by the live long-lived population multiplied by the granule size (Theorem 3); this version characterises how large it is and how it scales. The two experiments in version 3 did not exercise the mechanism they were intended to test (Section 11.5) and are replaced by new experiments on jemalloc and mimalloc (Section 8). A list of changes is at the end of the report.
-
 ## 1. Introduction
 
 Consider a long-running service built on a slab or arena allocator: a cache that deletes most of its entries after a burst of writes, or a batch job that keeps a small record from each large document it processes. Every allocation is eventually freed, so Valgrind and AddressSanitizer report nothing, and a heap profiler reports a modest volume of live data. Yet after the burst, resident memory stays several times above that live volume, and falls only when the survivors are freed or the service restarts. Tuning cache flush intervals and free-list capacities makes little difference.
@@ -453,32 +451,6 @@ All 31 cells pass. Mixed retention followed occ$`(V, F)`$ within 3% in all seven
 **A workload with a large short-lived footprint** (pre-registered). The server traces showed that routing can only pay if short-lived objects build a large footprint in the same size classes as predictable long-lived ones. For this workload, a pilot had to pass a gate on exactly those conditions (Section 6.3), computed from footprints and call-site profiles without looking at routing outcomes, before predictions were committed. Long-lived was defined as still alive at the next phase marker, because a threshold measured in events misclassified the temporaries of long batches. A Redis workload with large set unions failed the gate by construction (the temporary union cannot outgrow the long-lived sets it reads), and two Python configurations failed it before a third passed: a batch job, run on CPython’s interpreter and JSON parser with `PYTHONMALLOC=malloc`, that parses 500 JSON documents per peak, keeps them all alive, and after each parse creates a small summary record kept in a long-lived index. In the pilot, the 893 records allocated in a peak needed 14 slabs packed, against a short-lived footprint of 3,797 slabs in their size class, and the call-site rule caught 86% of long-lived allocations while misrouting 0.04% of short-lived ones.
 
 In the main trace, recorded after the predictions were committed, per-site routing cut trough retention by 54%, 71% and 63% at 4, 16 and 64 KiB pages (1,207 to 561, 780 to 230, and 303 to 112 slabs), and by 80–89% in the records’ size class; routing by actual lifetime cut it further, to 450, 157 and 68 slabs. One arena retained 2.7 times as much as lifetime routing at 4 KiB and 4.5 times at 64 KiB, so the amplification grew with page size. The predictions that routing would cut the record class by at least half, cut the total by at least 10%, and that one arena stays below 1.10 times random occupancy all held (9 of 9 cells). The prediction of the size of the savings from the occupancy formula failed in all 3 cells, in both directions: survivors were scattered less than at random (scatter index 0.15–0.49), so the formula overstated retention under one arena at 4 KiB and overstated the short-lived remainder under routing at 64 KiB. The workload is constructed, and bypassing pymalloc changes how a normal CPython process allocates, so this shows that routing pays when the conditions hold, not how often real programs create them.
-
-### A.5 Experiments in Version 3
-
-Version 3 reported two experiments on a different allocator; on re-examination, neither exercised the mechanism it was intended to test. In the parametric sweep, the allocator never advanced or closed an epoch, so the measured growth reflected long-lived objects that were never freed rather than retained granules. The two-point comparison used runs of different lengths and an allocator counter rather than a count of retained granules. Both are superseded by the experiments in Section 8, which count retained granules directly; the original data remain in the repository for reference.
-
-## Changes from Version 3
-
-- Retitled from “Drainability: When Coarse-Grained Memory Reclamation Produces Bounded Retention.”
-
-- Replaced the Pinning Growth Theorem (linear lower bound) with Theorem 3 (retention bounded by live overhanging allocations); the former result is kept only as Proposition 1. Removed the claim of a sharp bounded/unbounded dichotomy and the claim that drainability is necessary and sufficient for bounded retention.
-
-- Added a check, from one allocation trace, of whether routing can pay for a given program (Section 6.3).
-
-- Added the occupancy estimate, the observation that placement acts as routing, transient analysis, and the amplification factor with its dependence on load shape (Sections 4.3 and 4.4).
-
-- Defined the reclaim boundary operationally (Section 2.2); defined $`\textit{allocs}(g)`$ before use; defined the violation fraction.
-
-- Made the cache bound depend on the number of CPUs or threads; added Assumption 1(b).
-
-- Revised the discussion of EBR and RCU: EBR is treated as a family of RCU implementation techniques, and stalled readers as outside the model (Section 6.4).
-
-- Revised the discussion of diagnosis and remedies: granule-level tools such as `/proc/slabinfo` show the symptom, and configuration that changes routing or slab size can change retention (Section 5). Renamed “structural leak” to “structural retention”.
-
-- Replaced the version 3 experiments with new experiments on jemalloc and mimalloc, including pre-registered robustness conditions (Section 8).
-
-- Added related work on lifetime-based allocation, layered kernel allocation, page mobility and huge-page fragmentation, allocator placement policies, block-access estimation, and safe memory reclamation, and credited the occupancy formula to its sources.
 
 ## References
 
