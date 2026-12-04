@@ -14,6 +14,9 @@
  *
  * Usage: replay trace=PATH mode=mixed|oracle|site|profile T=EVENTS site_frac=0.5
  *               sample=EVENTS out=PREFIX
+ * class=T (default) classifies an allocation as long-lived if it lives longer
+ * than T events; class=phase classifies it as long-lived if it is still alive
+ * at the first phase marker after it was allocated (it survives its phase).
  * sample=0 means about 200 samples across the trace. Phase markers ('M'
  * records) set the current phase, which each summary row carries, and a
  * sample is also taken at every marker.
@@ -121,6 +124,7 @@ int main(int argc, char **argv) {
     double site_frac = atof(arg(argc, argv, "site_frac", "0.5"));
     uint64_t sample = strtoull(arg(argc, argv, "sample", "0"), NULL, 10);
     const char *out = arg(argc, argv, "out", "replay");
+    int by_phase = !strcmp(arg(argc, argv, "class", "T"), "phase");
     int m_oracle = !strcmp(mode, "oracle"), m_site = !strcmp(mode, "site");
     if (!path || (!m_oracle && !m_site && strcmp(mode, "mixed") && strcmp(mode, "profile"))) {
         fprintf(stderr, "usage: replay trace=PATH mode=mixed|oracle|site T=N site_frac=F sample=N out=PREFIX\n");
@@ -161,19 +165,45 @@ int main(int argc, char **argv) {
             else death[a] = i;
         }
     }
+    /* Next phase marker after each event (nev if none), for class=phase. */
+    uint64_t *next_mark = NULL;
+    if (by_phase) {
+        next_mark = malloc(nev * sizeof(uint64_t));
+        if (!next_mark) { fprintf(stderr, "OOM next_mark\n"); return 1; }
+        uint64_t nm = nev;
+        for (uint64_t i = nev; i-- > 0;) { next_mark[i] = nm; if (ev[i].op == 'M') nm = i; }
+    }
+#define IS_LONG(a) (by_phase ? (death[a] > next_mark[birth[a]]) : (death[a] - birth[a] > T))
+
     /* Site profiles. */
     for (uint64_t i = 0; i < nev; i++) {
         if (ev[i].op != 'A') continue;
         uint32_t a = free_of[i];
         site_t *s = site_get(ev[i].site);
         s->n++;
-        if (death[a] - birth[a] > T) s->nlong++;
+        if (IS_LONG(a)) s->nlong++;
     }
     uint64_t nsites = 0, nlong_sites = 0;
     for (uint64_t i = 0; i < stab_cap; i++)
         if (stab[i].h) { nsites++; nlong_sites += (double)stab[i].nlong / stab[i].n >= site_frac; }
 
     if (!strcmp(mode, "profile")) {
+        if (by_phase) {
+            uint64_t cnt = 0, caught = 0, misrouted = 0, nshort = 0, lsites = 0;
+            for (uint64_t k = 0; k < stab_cap; k++) if (stab[k].h && (double)stab[k].nlong / stab[k].n >= site_frac) lsites++;
+            for (uint64_t i = 0; i < nev; i++) {
+                if (ev[i].op != 'A') continue;
+                uint32_t a = free_of[i];
+                site_t *st2 = site_get(ev[i].site);
+                int lsite = (double)st2->nlong / st2->n >= site_frac;
+                int lng = IS_LONG(a);
+                if (lng) { cnt++; if (lsite) caught++; } else { nshort++; if (lsite) misrouted++; }
+            }
+            printf("class=phase long %.2f%% of allocs; long sites %llu; site rule catches %.1f%% of long allocs, "
+                   "misroutes %.2f%% of short\n", 100.0 * cnt / na, (unsigned long long)lsites,
+                   cnt ? 100.0 * caught / cnt : 0.0, nshort ? 100.0 * misrouted / nshort : 0.0);
+            return 0;
+        }
         uint64_t Ts[] = {1000, 10000, 100000, 1000000, 2000000, 5000000};
         uint64_t nev_alloc = na, never = 0;
         for (uint32_t a = 0; a < na; a++) never += death[a] == nev;
@@ -273,7 +303,7 @@ int main(int argc, char **argv) {
         uint32_t a = free_of[i];
         if (ev[i].op == 'A') {
             int toB = 0;
-            if (m_oracle) toB = death[a] - birth[a] > T;
+            if (m_oracle) toB = IS_LONG(a);
             else if (m_site) { site_t *s = site_get(ev[i].site); toB = (double)s->nlong / s->n >= site_frac; }
             size_t sz = ev[i].size ? ev[i].size : 1;
             rp[a] = mallocx(sz, toB ? flB : flA);
@@ -287,8 +317,8 @@ int main(int argc, char **argv) {
         }
     }
     fclose(fs); fclose(fb);
-    fprintf(stderr, "# trace=%s mode=%s T=%llu site_frac=%g events=%llu allocs=%u unmatched_frees=%llu "
-            "sites=%llu long_sites=%llu jemalloc_page=%zu\n", path, mode, (unsigned long long)T, site_frac,
+    fprintf(stderr, "# class=%s trace=%s mode=%s T=%llu site_frac=%g events=%llu allocs=%u unmatched_frees=%llu "
+            "sites=%llu long_sites=%llu jemalloc_page=%zu\n", by_phase ? "phase" : "T", path, mode, (unsigned long long)T, site_frac,
             (unsigned long long)nev, na, (unsigned long long)unmatched_frees, (unsigned long long)nsites,
             (unsigned long long)nlong_sites, page);
     return 0;

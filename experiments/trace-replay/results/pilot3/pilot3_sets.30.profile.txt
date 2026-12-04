@@ -1,0 +1,7 @@
+events 52033521 allocations 26037831 never_freed 42147 unmatched_frees 0 sites 1095
+T=1000     long 96.71% of allocs, 91.82% of bytes; long sites 948; site rule catches 99.6% of long allocs, misroutes 50.84% of short
+T=10000    long 83.56% of allocs, 83.30% of bytes; long sites 935; site rule catches 99.7% of long allocs, misroutes 88.99% of short
+T=100000   long 0.66% of allocs, 11.55% of bytes; long sites 904; site rule catches 67.4% of long allocs, misroutes 0.04% of short
+T=1000000  long 0.40% of allocs, 0.35% of bytes; long sites 900; site rule catches 43.6% of long allocs, misroutes 0.01% of short
+T=2000000  long 0.39% of allocs, 0.34% of bytes; long sites 900; site rule catches 44.3% of long allocs, misroutes 0.01% of short
+T=5000000  long 0.36% of allocs, 0.31% of bytes; long sites 900; site rule catches 47.3% of long allocs, misroutes 0.01% of short
