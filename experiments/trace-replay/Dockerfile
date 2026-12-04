@@ -24,6 +24,6 @@ RUN mkdir -p /src/sqlite && cd /src/sqlite \
     && curl -fsSL -o speedtest1.c https://raw.githubusercontent.com/sqlite/sqlite/version-3.46.1/test/speedtest1.c \
     && gcc -O2 -I sqlite-amalgamation-3460100 -o /usr/local/bin/speedtest1 speedtest1.c \
          sqlite-amalgamation-3460100/sqlite3.c -lpthread -ldl -lm
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx wrk \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx wrk git jq \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
