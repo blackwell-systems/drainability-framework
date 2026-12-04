@@ -146,6 +146,20 @@ Caveats: the program is constructed to create the conditions, though it runs
 CPython's real interpreter and JSON parser; `PYTHONMALLOC=malloc` bypasses
 pymalloc, the small-object allocator a normal CPython process uses.
 
+## Survey: how often do real workloads meet the conditions?
+
+`SURVEY_PLAN.md` (committed before any survey trace) lists eight real
+workloads, put through the routing check only (no routing outcomes): Python
+compiling and zipping its standard library, two SQLite `speedtest1` test sets,
+`git gc --aggressive` on the Redis source, `jq` over 200,000 records, Redis list
+traffic and nginx serving a 1 MiB file. Batch programs get phase markers at a
+fixed interval (`ticker.py`). Results: `results/survey/SUMMARY.md`.
+
+**None of the six scorable workloads met both conditions, and none met the
+footprint condition**; call sites were predictable in four. One SQLite run
+finished within a single marker interval (not scorable) and the other failed to
+run.
+
 ## What this shows
 
 Across five real workloads, retention was at or near the packed minimum in
@@ -166,9 +180,11 @@ every workload, but it did not predict the size of the savings.
 
 ## Limitations
 
-- Six workloads on four programs. Only the constructed Python workload had a
-  large short-lived footprint in the same size classes as long-lived objects;
-  how often real programs do is not known.
+- Twelve workloads were traced: six replayed under routing and six more put
+  through the routing check only. Only the constructed Python workload had a
+  large short-lived footprint in the same size classes as long-lived objects.
+  The survey is small and its workloads were chosen for convenience, so it
+  suggests the condition is uncommon rather than measuring how common it is.
 - The metric counts small-object slabs only; allocations over 14 KiB (such as
   Redis's 16 KiB client buffers) are not included.
 - The replay is single-threaded and bypasses the thread cache; realloc is

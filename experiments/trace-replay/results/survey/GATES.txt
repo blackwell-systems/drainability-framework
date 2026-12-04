@@ -1,0 +1,63 @@
+=== py-compileall
+trace py-compileall.30.bin events=14438551 markers=44
+long-lived objects allocated in peak 1 and alive at trough 1: 17084; classes covering 80%: [64]
+     64 B: long-lived    16702 (packed    261 slabs)  short-lived peak     285 slabs
+G1 footprint: short-lived peak 285 slabs vs 10 x packed 2610: FAIL
+G2 predictability (class=phase): catches 27.6%, misroutes 0.22%: FAIL
+GATE FAIL
+=== py-zipfile
+trace py-zipfile.32.bin events=614623 markers=2
+long-lived objects allocated in peak 1 and alive at trough 1: 4187; classes covering 80%: [32, 96]
+     32 B: long-lived     2773 (packed     22 slabs)  short-lived peak      16 slabs
+     96 B: long-lived      864 (packed      7 slabs)  short-lived peak       1 slabs
+G1 footprint: short-lived peak 17 slabs vs 10 x packed 290: FAIL
+G2 predictability (class=phase): catches 88.5%, misroutes 1.78%: PASS
+GATE FAIL
+=== sqlite-orm
+trace sqlite-orm.34.bin events=117276 markers=1
+Traceback (most recent call last):
+  File "/work/gate.py", line 27, in <module>
+    e_peak, e_trough = first[1], first[2]  # samples at the markers starting peak 1 and trough 1
+                                 ~~~~~^^^
+KeyError: 2
+=== sqlite-json
+trace sqlite-json.35.bin events=9418 markers=0
+Traceback (most recent call last):
+  File "/work/gate.py", line 27, in <module>
+    e_peak, e_trough = first[1], first[2]  # samples at the markers starting peak 1 and trough 1
+                       ~~~~~^^^
+KeyError: 1
+=== git-gc
+trace git-gc.55.bin events=460317 markers=5
+long-lived objects allocated in peak 1 and alive at trough 1: 145; classes covering 80%: [5120, 6144, 7168, 8192, 10240, 12288, 14336]
+   5120 B: long-lived        8 (packed      2 slabs)  short-lived peak       1 slabs
+   6144 B: long-lived       11 (packed      6 slabs)  short-lived peak       1 slabs
+   7168 B: long-lived       19 (packed      5 slabs)  short-lived peak       1 slabs
+   8192 B: long-lived       17 (packed     17 slabs)  short-lived peak       1 slabs
+  10240 B: long-lived       22 (packed     11 slabs)  short-lived peak       0 slabs
+  12288 B: long-lived       22 (packed     22 slabs)  short-lived peak       0 slabs
+  14336 B: long-lived       21 (packed     11 slabs)  short-lived peak       1 slabs
+G1 footprint: short-lived peak 5 slabs vs 10 x packed 740: FAIL
+G2 predictability (class=phase): catches 99.5%, misroutes 0.41%: PASS
+GATE FAIL
+=== jq
+trace jq.65.bin events=5712644 markers=38
+long-lived objects allocated in peak 1 and alive at trough 1: 81742; classes covering 80%: [32, 48]
+     32 B: long-lived    56590 (packed    443 slabs)  short-lived peak       0 slabs
+     48 B: long-lived    12576 (packed     50 slabs)  short-lived peak       1 slabs
+G1 footprint: short-lived peak 1 slabs vs 10 x packed 4930: FAIL
+G2 predictability (class=phase): catches 100.0%, misroutes 22.78%: FAIL
+GATE FAIL
+=== redis-lists
+trace redis-lists.66.bin events=17633811 markers=6
+long-lived objects allocated in peak 1 and alive at trough 1: 399; classes covering 80%: [48]
+     48 B: long-lived      368 (packed      2 slabs)  short-lived peak       1 slabs
+G1 footprint: short-lived peak 1 slabs vs 10 x packed 20: FAIL
+G2 predictability (class=phase): catches 94.4%, misroutes 0.0%: PASS
+GATE FAIL
+=== nginx-large
+trace nginx-large.88.bin events=460860 markers=6
+long-lived objects allocated in peak 1 and alive at trough 1: 0; classes covering 80%: []
+G1 footprint: short-lived peak 0 slabs vs 10 x packed 0: FAIL
+G2 predictability (class=phase): catches 100.0%, misroutes 0.0%: PASS
+GATE FAIL

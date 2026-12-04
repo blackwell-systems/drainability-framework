@@ -1,0 +1,1 @@
+class=phase long 99.67% of allocs; long sites 81; site rule catches 100.0% of long allocs, misroutes 22.78% of short
