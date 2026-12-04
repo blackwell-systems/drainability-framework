@@ -1,0 +1,2 @@
+size  long-lived (max live)  short-lived (max live)  short-lived (max slabs)
+  512                   2002                       0                        0

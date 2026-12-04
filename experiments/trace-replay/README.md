@@ -70,7 +70,7 @@ turned out to be uninformative:
   at most 2.2% and per-site routing is up to 12.5% worse (the second arena's
   own overhead); in SQLite, both are slightly worse than mixed.
 
-See `results/HELDOUT.md` and `results/redis/SUMMARY.txt`.
+See `results/HELDOUT.md`, `results/redis/SUMMARY.txt`, and the post-hoc footprint checks in `results/*/FOOTPRINT.txt` (`check_footprint.py`).
 
 ## Round 2: servers with long-lived connections (pre-registered)
 
@@ -89,12 +89,19 @@ files. Results: `results/SERVERS.md`. **9 of 15 cells pass.**
   overhead. P2 (savings of at least 20%) failed in 3 of 3 cells, and P4 (the
   formula's predicted savings within ±25%) failed in 3 of 3: the formula
   predicted savings of 152, 40 and 2 slabs, against measured changes of −12 to
-  −14. The short-lived traffic never builds a large footprint (each command's
-  temporary objects are freed and their slots reused at once), so the
-  long-lived objects fill their own slabs.
+  −14. A check made after scoring shows why: during peaks, short-lived
+  objects in each size class numbered at most about 100 at any moment and
+  fitted in one slab, because each command's temporary objects are freed
+  almost immediately. With a short-lived footprint of one slab per class,
+  long-lived objects cannot be scattered. The workload tested whether
+  long-lived allocations come from predictable call sites (they do) but not
+  whether they mix with a large short-lived footprint; the pilot checked only
+  the first. This is a limitation of the workload, not evidence that routing
+  cannot pay.
 - **nginx (control):** packed (scatter index 0.00) and unaffected by routing,
   as predicted (P3, 3 of 3). Its per-connection and per-request pools already
-  route by lifetime.
+  route by lifetime, and its long-lived connection pools fall in a size class
+  (512 bytes) that holds no short-lived objects at all.
 - **P1 (occupancy as an upper estimate):** 6 of 6.
 
 ## What this shows
@@ -104,18 +111,24 @@ four (SQLite, GCC, Redis with client connections, nginx) and at the
 random-occupancy estimate in one (Redis under random deletes). The occupancy
 formula is an upper estimate of placement-driven retention, accurate when
 survival is random with respect to allocation order. In none of the
-five did lifetime-based routing recover more than about 2%: where allocation
-order already packs survivors, there is nothing to recover; where survival is
-random (Redis under deletes), no routing rule can predict it. The large savings
-in the synthetic experiments need a large footprint of short-lived objects with
-predictable long-lived objects scattered through it; none of these workloads
-produced that, including a server designed to test it.
+five did lifetime-based routing recover more than about 2%, for three reasons:
+allocation order already packed survivors (SQLite, GCC); short-lived objects
+were too few at any moment, or in different size classes, to scatter the
+long-lived ones (Redis with connections, nginx); or survival was random and
+unpredictable at allocation (Redis under deletes). Size classes are a routing
+function of their own. The large savings in the synthetic experiments need a
+large footprint of short-lived objects in the same size classes as
+predictable long-lived ones. None of these workloads had that footprint, so
+they neither confirm nor rule out savings where it exists.
 
 ## Limitations
 
-- Five workloads on four programs. Workloads with large transient footprints
-  (for example request handling that builds large temporary structures) were
-  not traced.
+- Five workloads on four programs, none with a large short-lived footprint in
+  the same size classes as long-lived objects. The server workload meant to
+  create one did not; a future pilot should check the footprint as well as
+  call-site predictability before predictions are committed.
+- The metric counts small-object slabs only; allocations over 14 KiB (such as
+  Redis's 16 KiB client buffers) are not included.
 - The replay is single-threaded and bypasses the thread cache; realloc is
   replayed as free plus allocate.
 - The oracle and site policies use the full trace to classify lifetimes.
