@@ -1,0 +1,3 @@
+# page_capacity=255
+# mode=isolated p=0.05 L=600 dist=fixed N=1600 peak_objs=16384 trough_objs=64 phase=400 size=256 ll_pos=random seed=3 mimalloc_version=212 purge_delay=0 usable=256
+# done: long-lived still live=6

@@ -1,5 +1,7 @@
 # Drainability Framework: Supporting Data and Implementation
 
+> **Superseded (paper version 4).** These are the version 3 experiments, kept for reference. On re-examination they did not exercise the mechanism they were meant to test: the parametric sweep's harness never advanced or closed an epoch (every run log reports zero of each), and the two-point comparison used runs of different lengths and an allocator counter rather than a count of retained granules. The current experiments are in [`../experiments/`](../experiments/); see Section 8.5 of the paper. The descriptions below predate this note.
+
 This directory contains the empirical validation data and implementation documentation supporting the drainability framework paper.
 
 ## Overview
