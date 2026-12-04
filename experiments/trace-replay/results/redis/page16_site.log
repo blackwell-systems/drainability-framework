@@ -1,0 +1,1 @@
+# trace=traces/redis.30.bin mode=site T=1000000 site_frac=0.5 events=20474436 allocs=10282067 unmatched_frees=0 sites=1055 long_sites=910 jemalloc_page=65536
