@@ -1,3 +1,4 @@
 trace_shim.so
 replay_p*
 traces/
+__pycache__/
