@@ -1,0 +1,1 @@
+# class=phase trace=traces/main3_py.29.bin mode=oracle T=1000000 site_frac=0.5 events=9168254 allocs=4585650 unmatched_frees=0 sites=8876 long_sites=5255 jemalloc_page=4096
