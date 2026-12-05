@@ -246,7 +246,7 @@ The remedy is a routing change: allocate connection objects from a connection-sc
 
 ### 6.3 Checking Whether Routing Will Pay
 
-Routing reduces retention only under two conditions, and both can be checked from one allocation trace before changing any code. The procedure below is the gate used in Section 8.7; the tools are in the `experiments/trace-replay` directory of the accompanying repository.
+Routing reduces retention only under two conditions, and both can be checked from one allocation trace before changing any code. The procedure below is the gate used in Section 8.7; the research tools are in the `experiments/trace-replay` directory of the accompanying repository, and the `check` directory packages them as a single command that traces a program and reports both checks.
 
 1.  **Record a trace** of every allocation and free, with a call-site identifier taken from the stack, while the program runs a representative load that rises and falls. Mark the phase boundaries (for example, the end of a burst of work).
 

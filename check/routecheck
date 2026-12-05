@@ -1,0 +1,70 @@
+#!/bin/sh
+# routecheck: trace a program's allocations, then check whether routing
+# long-lived allocations to their own arena could reduce its retained memory.
+#
+#   routecheck [--interval SECONDS] [--keep DIR] -- COMMAND [ARGS...]
+#   routecheck --self-marked [--keep DIR] -- COMMAND [ARGS...]
+#
+# --interval S   send a phase marker every S seconds (default 1): "long-lived"
+#                then means "still alive at the next marker"
+# --self-marked  the program sends its own markers at phase boundaries
+#                (SIGRTMIN+3 to itself, e.g. at the end of each batch or load phase)
+# --keep DIR     keep the trace and intermediate files in DIR
+set -eu
+R=/opt/routecheck
+interval=1; self=0; keep=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --interval) interval=$2; shift 2 ;;
+    --self-marked) self=1; shift ;;
+    --keep) keep=$2; shift 2 ;;
+    --) shift; break ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || { echo "usage: routecheck [--interval S | --self-marked] [--keep DIR] -- COMMAND [ARGS...]" >&2; exit 2; }
+
+W=${keep:-$(mktemp -d /tmp/routecheck.XXXXXX)}
+mkdir -p "$W"
+echo "routecheck: tracing: $*" >&2
+status=0
+if [ "$self" = 1 ]; then
+  env LD_PRELOAD=$R/trace_shim.so TRACE_OUT="$W/t" "$@" || status=$?
+else
+  python3 $R/ticker.py "$interval" env LD_PRELOAD=$R/trace_shim.so TRACE_OUT="$W/t" "$@" || status=$?
+fi
+[ "$status" = 0 ] || echo "routecheck: note: the command exited with status $status" >&2
+
+trace=$(ls -S "$W"/t.*.bin 2>/dev/null | head -1 || true)
+[ -n "$trace" ] || { echo "routecheck: no trace was written (is the program dynamically linked against libc malloc?)" >&2; exit 1; }
+base=${trace%.bin}
+echo "routecheck: analysing $(basename "$trace") (the largest of $(ls "$W"/t.*.bin | wc -l) process traces)" >&2
+
+# The footprint test reads the first phase (between markers 1 and 2), so sample
+# it at least 100 times, and the whole trace at most about 20,000 times.
+sample=$(python3 - "$trace" <<'EOF'
+import sys
+pos, n = [], 0
+with open(sys.argv[1], "rb") as f:
+    while len(pos) < 2:
+        chunk = f.read(32 << 20)
+        if not chunk:
+            break
+        for j, op in enumerate(chunk[0::32]):
+            if op == ord("M"):
+                pos.append(n + j)
+                if len(pos) == 2:
+                    break
+        n += len(chunk) // 32
+    rest = f.seek(0, 2) // 32
+phase1 = pos[1] - pos[0] if len(pos) == 2 else rest
+print(max(1, phase1 // 100, rest // 20000))
+EOF
+)
+export MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0
+$R/replay trace="$trace" mode=profile class=phase > "$W/profile.txt" 2>"$W/replay.err" || true
+$R/replay trace="$trace" mode=site class=phase sample="$sample" out="$W/site" 2>>"$W/replay.err" >/dev/null || true
+python3 $R/gate.py "$W/site" "$W/profile.txt" > "$W/gate.txt" 2>&1 || true
+python3 $R/report.py "$base" "$W" "$*"
+[ -n "$keep" ] || rm -rf "$W"

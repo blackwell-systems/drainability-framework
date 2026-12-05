@@ -205,6 +205,16 @@ int main(int argc, char **argv) {
             printf("class=phase long %.2f%% of allocs; long sites %llu; site rule catches %.1f%% of long allocs, "
                    "misroutes %.2f%% of short\n", 100.0 * cnt / na, (unsigned long long)lsites,
                    cnt ? 100.0 * caught / cnt : 0.0, nshort ? 100.0 * misrouted / nshort : 0.0);
+            /* The ten call sites with the most long-lived allocations. */
+            for (int r = 0; r < 10; r++) {
+                site_t *best = NULL;
+                for (uint64_t k = 0; k < stab_cap; k++)
+                    if (stab[k].h && stab[k].nlong && (!best || stab[k].nlong > best->nlong)) best = &stab[k];
+                if (!best) break;
+                printf("longsite %016llx long %llu of %llu\n", (unsigned long long)best->h,
+                       (unsigned long long)best->nlong, (unsigned long long)best->n);
+                best->nlong = 0;  /* exclude from later ranks; profile mode exits below */
+            }
             return 0;
         }
         uint64_t Ts[] = {1000, 10000, 100000, 1000000, 2000000, 5000000};
