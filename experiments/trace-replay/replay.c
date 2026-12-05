@@ -20,6 +20,9 @@
  * sample=0 means about 200 samples across the trace. Phase markers ('M'
  * records) set the current phase, which each summary row carries, and a
  * sample is also taken at every marker.
+ * Each summary row also counts the 2 MiB-aligned address regions that hold at
+ * least one live object (reg2m, and per arena reg2m_A, reg2m_B): the huge pages
+ * that could not be released if memory were returned in whole 2 MiB pages.
  * Writes PREFIX.summary.csv (one row per sample) and PREFIX.bins.csv (one row
  * per sample, arena and small size class with live objects or slabs).
  * Run with MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0.
@@ -269,7 +272,14 @@ int main(int argc, char **argv) {
     snprintf(fn, sizeof(fn), "%s.bins.csv", out);
     FILE *fb = fopen(fn, "w");
     if (!rp || !rarena || !fs || !fb) { fprintf(stderr, "setup failed\n"); return 1; }
-    fprintf(fs, "event,phase,live_bytes,live_objs,arenaA_pactive,arenaB_pactive,allocated,active\n");
+    fprintf(fs, "event,phase,live_bytes,live_objs,arenaA_pactive,arenaB_pactive,allocated,active,reg2m,reg2m_A,reg2m_B\n");
+    /* Live-allocation list (swap-remove) and a per-sample region set, for reg2m. */
+    uint32_t *live_list = malloc((size_t)na * sizeof(uint32_t));
+    uint32_t *live_pos = malloc((size_t)na * sizeof(uint32_t));
+    uint64_t nlive = 0;
+    uint64_t rset_cap = 1 << 16;
+    uint64_t *rset = malloc(rset_cap * sizeof(uint64_t));
+    if (!live_list || !live_pos || !rset) { fprintf(stderr, "OOM live list\n"); return 1; }
     unsigned phase = 0;
     fprintf(fb, "event,arena,size,nregs,curslabs,curregs\n");
     uint64_t live_bytes = 0, live_objs = 0;
@@ -286,8 +296,29 @@ int main(int argc, char **argv) {
             snprintf(nm, sizeof(nm), "stats.arenas.%u.pactive", arenaA); size_t pa = rd(nm);
             size_t pb = 0;
             if (arenaB != arenaA) { snprintf(nm, sizeof(nm), "stats.arenas.%u.pactive", arenaB); pb = rd(nm); }
-            fprintf(fs, "%llu,%u,%llu,%llu,%zu,%zu,%zu,%zu\n", (unsigned long long)i, phase, (unsigned long long)live_bytes,
-                    (unsigned long long)live_objs, pa, pb, rd("stats.allocated"), rd("stats.active"));
+            /* Count distinct 2 MiB regions holding live objects (keys: region<<1 | arena). */
+            uint64_t need = 1; while (need < nlive * 2 + 1024) need <<= 1;
+            if (need > rset_cap) { free(rset); rset_cap = need; rset = malloc(rset_cap * sizeof(uint64_t)); }
+            uint64_t cap = need < rset_cap ? need : rset_cap;
+            memset(rset, 0xff, cap * sizeof(uint64_t));
+            uint64_t regAll = 0, regA = 0, regB = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                memset(rset, 0xff, cap * sizeof(uint64_t));
+                for (uint64_t k = 0; k < nlive; k++) {
+                    uint32_t a2 = live_list[k];
+                    uint64_t region = ((uint64_t)(uintptr_t)rp[a2]) >> 21;
+                    uint64_t key = pass == 0 ? region : ((region << 1) | rarena[a2]);
+                    uint64_t h = hash64(key) & (cap - 1);
+                    while (rset[h] != UINT64_MAX && rset[h] != key) h = (h + 1) & (cap - 1);
+                    if (rset[h] == UINT64_MAX) {
+                        rset[h] = key;
+                        if (pass == 0) regAll++; else if (rarena[a2]) regB++; else regA++;
+                    }
+                }
+            }
+            fprintf(fs, "%llu,%u,%llu,%llu,%zu,%zu,%zu,%zu,%llu,%llu,%llu\n", (unsigned long long)i, phase, (unsigned long long)live_bytes,
+                    (unsigned long long)live_objs, pa, pb, rd("stats.allocated"), rd("stats.active"),
+                    (unsigned long long)regAll, (unsigned long long)regA, (unsigned long long)regB);
             unsigned ars[2] = {arenaA, arenaB};
             for (int k = 0; k < (arenaB != arenaA ? 2 : 1); k++)
                 for (unsigned j = 0; j < nbins; j++) {
@@ -311,9 +342,11 @@ int main(int argc, char **argv) {
             rarena[a] = (uint8_t)toB;
             rsize[a] = sz;
             live_bytes += sz; live_objs++;
+            live_pos[a] = (uint32_t)nlive; live_list[nlive++] = a;
         } else if (a != NONE) {
             dallocx(rp[a], rarena[a] ? flB : flA);
             live_bytes -= rsize[a]; live_objs--;
+            { uint32_t last = live_list[--nlive]; live_list[live_pos[a]] = last; live_pos[last] = live_pos[a]; }
         }
     }
     fclose(fs); fclose(fb);
