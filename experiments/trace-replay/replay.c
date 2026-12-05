@@ -17,7 +17,10 @@
  * class=T (default) classifies an allocation as long-lived if it lives longer
  * than T events; class=phase classifies it as long-lived if it is still alive
  * at the first phase marker after it was allocated (it survives its phase).
- * sample=0 means about 200 samples across the trace. Phase markers ('M'
+ * sample=0 means about 200 samples across the trace. jitter=1 spaces samples
+ * at random (uniform between 1 and 2 x sample - 1 events, fixed seed) instead
+ * of every sample events, so that a workload with fixed-length units of work
+ * cannot be sampled at the same point of every unit. Phase markers ('M'
  * records) set the current phase, which each summary row carries, and a
  * sample is also taken at every marker.
  * Each summary row also counts the 2 MiB-aligned address regions that hold at
@@ -126,6 +129,7 @@ int main(int argc, char **argv) {
     uint64_t T = strtoull(arg(argc, argv, "T", "1000000"), NULL, 10);
     double site_frac = atof(arg(argc, argv, "site_frac", "0.5"));
     uint64_t sample = strtoull(arg(argc, argv, "sample", "0"), NULL, 10);
+    int jitter = atoi(arg(argc, argv, "jitter", "0"));
     const char *out = arg(argc, argv, "out", "replay");
     int by_phase = !strcmp(arg(argc, argv, "class", "T"), "phase");
     int m_oracle = !strcmp(mode, "oracle"), m_site = !strcmp(mode, "site");
@@ -296,10 +300,16 @@ int main(int argc, char **argv) {
     uint64_t *rsize = malloc((size_t)na * sizeof(uint64_t));
     size_t page = rd("arenas.page");
 
+    uint64_t next_s = 0, rng = 0x9e3779b97f4a7c15ull;
     for (uint64_t i = 0; i <= nev; i++) {
         int at_marker = 0;
         if (i < nev && ev[i].op == 'M') { phase = (unsigned)ev[i].size; at_marker = 1; }
-        if (i % sample == 0 || i == nev || at_marker) {
+        int due = jitter ? i == next_s : i % sample == 0;
+        if (jitter && due) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            next_s += 1 + rng % (2 * sample - 1);
+        }
+        if (due || i == nev || at_marker) {
             uint64_t e = 1; size_t esz = sizeof(e);
             mallctl("epoch", &e, &esz, &e, esz);
             char nm[96];

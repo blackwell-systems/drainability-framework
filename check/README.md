@@ -38,22 +38,30 @@ allocated with `malloc`, where the tracer can see them:
 docker run --rm -v "$PWD:/work" -e PYTHONMALLOC=malloc routecheck -- python3 my_job.py
 ```
 
-On Linux you can also build the pieces natively; see the `Dockerfile` for the
-three commands.
+A program you compile must be a Linux build; a macOS binary will not run in the
+container. The image has GCC, so build it there:
+
+```sh
+docker run --rm -v "$PWD:/work" --entrypoint gcc routecheck -g -O2 -o my-program my-program.c
+```
+
+`-g` lets the report name functions. On Linux you can also build the tracer and
+replayer natively; see the `Dockerfile` for the commands.
 
 ## Phases: what "long-lived" means
 
 The check judges lifetimes against **phase markers**: an object is long-lived
-if it is still alive at the next marker after it was allocated. The first phase
-(between markers 1 and 2) should be representative busy work.
+if it is still alive at the next marker after it was allocated. The check reads
+the phase **between the first and second markers** and treats everything before
+the first marker as start-up, so that phase should be representative busy work.
 
 - **Default, `--interval SECONDS` (1 s):** a marker every interval. Choose an
   interval much longer than one unit of work (a request, a batch, a document),
   or the temporaries of a unit that straddles a marker are counted as
   long-lived.
 - **`--self-marked`:** the program marks its own phase boundaries, which is
-  more accurate. Send signal `SIGRTMIN+3` to the process at each boundary, for
-  example at the end of each batch:
+  more accurate. Send signal `SIGRTMIN+3` to the process **when each phase
+  begins**, so that the first marker starts the busy work you want checked:
   - C: `raise(SIGRTMIN + 3);`
   - Python: `os.kill(os.getpid(), signal.SIGRTMIN + 3)`
   - from outside, for a server between load phases: `kill -s RTMIN+3 <pid>`
@@ -77,7 +85,7 @@ Example, the paper's constructed batch job (`experiments/trace-replay/parse_keep
 
 ```
 Long-lived objects (allocated in the first phase, still alive in the next): 1,896
-1. Footprint: short-lived objects in the same size classes peaked at 713 slabs;
+1. Footprint: short-lived objects in the same size classes peaked at 749 slabs;
    routing can pay only if that is at least 300 (10 x what the long-lived objects need).  PASS
 2. Predictability: routing by call site would catch 83.6% of long-lived allocations
    (need >= 80%) and misroute 0.03% of short-lived ones (need <= 5%).  PASS
@@ -91,9 +99,12 @@ Result: Lifetime routing could reduce retained memory. ...
   `malloc` and friends. Statically linked programs, and programs with their own
   allocator (Go, Java, Redis built with jemalloc), are not seen; build them
   against libc `malloc` where possible.
-- **Slow.** Every allocation is recorded with a stack hash, so the program runs
-  several times slower and the trace takes 32 bytes per allocation and free.
-  Use a shorter workload than production.
+- **Slow, and bounded by memory.** Every allocation is recorded with a stack
+  hash, so the program runs several times slower and the trace takes 32 bytes
+  per allocation and free. Replaying the trace needs memory in proportion to
+  it: with Docker's default 2 GB, a trace of about 20 million events works and
+  one of 70 million did not. Use a shorter workload than production, or give
+  Docker more memory; routecheck says so if the replay runs out.
 - **One run, one workload, one process.** The report covers the largest process
   traced (forked children get their own traces, kept with `--keep DIR`).
   Lifetimes depend on the load and on where the phase markers fall.

@@ -23,7 +23,23 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+case "$interval" in
+  ''|*[!0-9.]*|*.*.*|.) echo "routecheck: --interval needs a number of seconds, such as 1 or 0.5" >&2; exit 2 ;;
+esac
 [ $# -gt 0 ] || { echo "usage: routecheck [--interval S | --self-marked] [--keep DIR] -- COMMAND [ARGS...]" >&2; exit 2; }
+
+# A file that is neither an ELF executable nor a script cannot run here (for example a macOS binary).
+if [ -f "$1" ]; then
+  magic=$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')
+  case "$magic" in
+    7f454c46|2321*) ;;
+    *) echo "routecheck: '$1' is not a Linux executable. A macOS binary will not run in the container;" >&2
+       echo "  build the program inside it instead (see the guide)." >&2; exit 1 ;;
+  esac
+fi
+case "$(basename "$1")" in
+  python*) [ "${PYTHONMALLOC:-}" = malloc ] || echo "routecheck: note: for Python, run with -e PYTHONMALLOC=malloc, or Python's own allocator hides most objects from the tracer" >&2 ;;
+esac
 
 W=${keep:-$(mktemp -d /tmp/routecheck.XXXXXX)}
 mkdir -p "$W"
@@ -34,6 +50,12 @@ if [ "$self" = 1 ]; then
 else
   python3 $R/ticker.py "$interval" env LD_PRELOAD=$R/trace_shim.so TRACE_OUT="$W/t" "$@" || status=$?
 fi
+if [ "$status" = 127 ] || [ "$status" = 126 ]; then
+  echo "routecheck: could not run '$1' (exit status $status). The command must be a Linux program" >&2
+  echo "  inside the container: mount its directory with -v \"\$PWD:/work\" and give a path such as" >&2
+  echo "  ./my-program. A macOS binary will not run; build it in the container (see the guide)." >&2
+  exit 1
+fi
 [ "$status" = 0 ] || echo "routecheck: note: the command exited with status $status" >&2
 
 trace=$(ls -S "$W"/t.*.bin 2>/dev/null | head -1 || true)
@@ -42,7 +64,8 @@ base=${trace%.bin}
 echo "routecheck: analysing $(basename "$trace") (the largest of $(ls "$W"/t.*.bin | wc -l) process traces)" >&2
 
 # The footprint test reads the first phase (between markers 1 and 2), so sample
-# it at least 100 times, and the whole trace at most about 20,000 times.
+# it at least 100 times, and the whole trace at most about 20,000 times, at random
+# spacing (jitter=1) so that regular units of work are not always caught at one point.
 sample=$(python3 - "$trace" <<'EOF'
 import sys
 pos, n = [], 0
@@ -63,8 +86,17 @@ print(max(1, phase1 // 100, rest // 20000))
 EOF
 )
 export MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0
-$R/replay trace="$trace" mode=profile class=phase > "$W/profile.txt" 2>"$W/replay.err" || true
-$R/replay trace="$trace" mode=site class=phase sample="$sample" out="$W/site" 2>>"$W/replay.err" >/dev/null || true
+rs=0
+$R/replay trace="$trace" mode=profile class=phase > "$W/profile.txt" 2>"$W/replay.err" || rs=$?
+[ "$rs" != 0 ] || $R/replay trace="$trace" mode=site class=phase sample="$sample" jitter=1 out="$W/site" 2>>"$W/replay.err" >/dev/null || rs=$?
+if [ "$rs" != 0 ]; then
+  ev=$(( $(stat -c %s "$trace") / 32 ))
+  echo "routecheck: the replay failed (exit status $rs): $(tail -1 "$W/replay.err")" >&2
+  echo "  The trace has $ev events, which may be too many to replay in the memory available. Use a" >&2
+  echo "  shorter run of the workload, or give Docker more memory." >&2
+  [ -n "$keep" ] || rm -rf "$W"
+  exit 1
+fi
 python3 $R/gate.py "$W/site" "$W/profile.txt" > "$W/gate.txt" 2>&1 || true
 python3 $R/report.py "$base" "$W" "$*"
 [ -n "$keep" ] || rm -rf "$W"
