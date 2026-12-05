@@ -1,0 +1,1 @@
+# class=phase trace=traces/survey/py-zipfile.32.bin mode=mixed T=1000000 site_frac=0.5 events=614623 allocs=309944 unmatched_frees=0 sites=9031 long_sites=5574 jemalloc_page=4096

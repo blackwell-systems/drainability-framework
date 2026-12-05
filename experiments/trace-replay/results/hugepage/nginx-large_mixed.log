@@ -1,0 +1,1 @@
+# class=phase trace=traces/survey/nginx-large.88.bin mode=mixed T=1000000 site_frac=0.5 events=460860 allocs=229436 unmatched_frees=1987 sites=16 long_sites=5 jemalloc_page=4096

@@ -160,6 +160,26 @@ footprint condition**; call sites were predictable in four. One SQLite run
 finished within a single marker interval (not scorable) and the other failed to
 run.
 
+## Huge pages: does routing save more at 2 MiB? (pre-registered)
+
+`HUGEPAGE_PREDICTIONS.md` was committed before the run. The replayer counts
+the 2 MiB regions holding a live object (`reg2m`): the huge pages that could
+not be released if memory were returned in whole huge pages. All twelve traces
+were replayed under one arena and under lifetime-oracle routing. Results:
+`results/HUGEPAGE.md`.
+
+- **H1 (savings at 2 MiB at least as large as at 4 KiB): 5 of 12. H2 (a real
+  trace crossing from under 10% to over 20% savings): failed.**
+- In the constructed Python batch job, huge pages roughly doubled routing's
+  benefit: 43% saved in 4 KiB pages, 82% in 2 MiB regions (22 to 4).
+- In the eleven real traces, routing did not help at 2 MiB either, and in seven
+  it was worse than at 4 KiB: a second arena needs at least one huge page of its
+  own, and these heaps spanned only 3 to 92 huge pages, so one extra page cost up
+  to a quarter of the total.
+- Huge pages magnify both the benefit where the condition holds and the fixed
+  cost of isolation where it does not. Large servers, with heaps of thousands of
+  huge pages, were not traced.
+
 ## What this shows
 
 Across five real workloads, retention was at or near the packed minimum in
@@ -200,7 +220,8 @@ docker run --rm -v "$PWD":/work drain-trace sh -c './replay_all.sh traces/redis.
 docker run --rm --ulimit nofile=65536:65536 -v "$PWD":/work drain-trace ./trace_servers.sh
 docker run --rm -v "$PWD":/work drain-trace ./replay_servers.sh
 docker run --rm -v "$PWD":/work drain-trace ./trace_python_main.sh
-python3 analyze_trace.py results/redis 0.5 && python3 score_heldout.py && python3 score_servers.py && python3 score_python.py
+docker run --rm -v "$PWD":/work drain-trace ./run_hugepage.sh
+python3 analyze_trace.py results/redis 0.5 && python3 score_heldout.py && python3 score_servers.py && python3 score_python.py && python3 score_hugepage.py
 ```
 
 Trace files (up to about 1.2 GB) are not committed; the scripts regenerate

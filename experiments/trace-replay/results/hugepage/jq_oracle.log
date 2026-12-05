@@ -1,0 +1,1 @@
+# class=phase trace=traces/survey/jq.65.bin mode=oracle T=1000000 site_frac=0.5 events=5712644 allocs=2856309 unmatched_frees=0 sites=582 long_sites=81 jemalloc_page=4096

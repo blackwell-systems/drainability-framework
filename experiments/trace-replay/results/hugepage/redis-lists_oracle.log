@@ -1,0 +1,1 @@
+# class=phase trace=traces/survey/redis-lists.66.bin mode=oracle T=1000000 site_frac=0.5 events=17633811 allocs=8825181 unmatched_frees=0 sites=1055 long_sites=898 jemalloc_page=4096

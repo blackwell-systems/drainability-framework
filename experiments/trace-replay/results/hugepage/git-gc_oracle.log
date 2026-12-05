@@ -1,0 +1,1 @@
+# class=phase trace=traces/survey/git-gc.55.bin mode=oracle T=1000000 site_frac=0.5 events=460317 allocs=230365 unmatched_frees=0 sites=410 long_sites=155 jemalloc_page=4096
