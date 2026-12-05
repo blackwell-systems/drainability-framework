@@ -34,3 +34,6 @@ python3 predict.py       # prints the prediction table
 ```
 
 Recorded on Linux 6.8.0-117-generic (Ubuntu), aarch64, 2 CPUs, 4 KiB pages.
+
+Note: `PREDICTIONS.md` (pre-registered, left unchanged) calls ceil(V/C) "the lower
+bound of Theorem 1"; in the paper it is Theorem 3.

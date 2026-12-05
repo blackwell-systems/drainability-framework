@@ -5,7 +5,7 @@ For V survivors among N test objects packed c to a slab (F = N / c slabs):
   random: Yao (1977), exact for survivors drawn without replacement:
             F * (1 - prod_{i<V} (N - c - i) / (N - i))
           Cardenas (1975), the estimate used in the paper: F * (1 - (1 - 1/F)^V)
-  packed: ceil(V / c)          (the lower bound of Theorem 1)
+  packed: ceil(V / c)          (the lower bound of Theorem 3)
   stride: V                    (one survivor per slab: the upper bound, min(V, F))
 """
 import math

@@ -19,7 +19,7 @@ footprint condition.** Call sites were predictable in four of the six. Where
 long-lived objects exist, short-lived objects did not build a large footprint
 in the same size classes.
 
-**Recheck with dense sampling (2026-12-05).** The gate reads the short-lived
+**Recheck with dense sampling (2026-12-04).** The gate reads the short-lived
 footprint at replay samples, about 200 across the trace, so a short first phase
 could be under-sampled. Rerunning the six scorable workloads with the first
 phase sampled at least 100 times changed the footprint by at most 3 slabs
