@@ -48,7 +48,7 @@ open(sys.argv[1], 'w').write(md)
 
 # number headings and wrap with title
 lines = open(sys.argv[1]).read().split('\n')
-skip = {'Abstract', 'Changes from Version 3', 'References'}
+skip = {'Abstract', 'References'}
 s1 = s2 = 0
 out = []
 appendix = False
@@ -68,5 +68,5 @@ for ln in lines:
         s2 += 1; ln = '### %d.%d %s' % (s1, s2, ln[3:])
     out.append(ln)
 paper = '\n'.join(out)
-title = '# Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation\n\n**Dayna Blackwell, 2026 (revised version 4)**\n\n'
+title = '# Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation\n\n**Dayna Blackwell, 2026**\n\n'
 open(sys.argv[1], 'w').write(title + paper)

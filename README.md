@@ -4,7 +4,7 @@
 
 # Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation
 
-**Dayna Blackwell, 2026 (revised version 4)**
+**Dayna Blackwell, 2026**
 
 ## Abstract
 
@@ -560,7 +560,7 @@ Z. Zhou, V. Gogte, N. Vaish, C. Kennelly, P. Xia, S. Kanev, T. Moseley, C
 
 *If you use this work, please cite:*
 
-Blackwell, D. (2026). Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation. Technical Report, version 4. `doi:10.5281/zenodo.18653776`
+Blackwell, D. (2026). Drainability: Lifetime Alignment and Retention Amplification in Coarse-Grained Memory Reclamation. Preprint. `doi:10.5281/zenodo.18653776`
 
     @techreport{blackwell2026drainability,
       title   = {Drainability: Lifetime Alignment and Retention
@@ -568,7 +568,7 @@ Blackwell, D. (2026). Drainability: Lifetime Alignment and Retention Amplificati
       author  = {Blackwell, Dayna},
       year    = {2026},
       doi     = {10.5281/zenodo.18653776},
-      note    = {Technical Report, version 4},
+      note    = {Preprint},
       license = {CC-BY-4.0}
     }
 
